@@ -125,6 +125,7 @@ def admin_menu_keyboard() -> ReplyKeyboardMarkup:
     buttons = [
         [KeyboardButton("📋 Ochiq murojaatlar"), KeyboardButton("👥 Foydalanuvchilar")],
         [KeyboardButton("🚫 Bloklanganlar"),     KeyboardButton("📊 Statistika")],
+        [KeyboardButton("📢 E'lon yuborish"),    KeyboardButton("⚙️ Sozlamalar")],
     ]
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True)
 
@@ -140,23 +141,76 @@ def admin_ticket_keyboard(ticket_num: str, user_id: int, is_banned: bool = False
         [
             InlineKeyboardButton("✅ Yopish", callback_data=f"close_{ticket_num}"),
             ban_btn,
-        ]
+        ],
+        [
+            InlineKeyboardButton("📜 Suhbat tarixi", callback_data=f"hist_{user_id}"),
+        ],
     ])
 
 
 def admin_user_actions(user_id: int, is_banned: bool = False) -> InlineKeyboardMarkup:
     """Yangi foydalanuvchi xabarida admin uchun tugmalar"""
-    if is_banned:
-        return InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data=f"unban_{user_id}")]
-        ])
+    ban_btn = (
+        InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data=f"unban_{user_id}")
+        if is_banned else
+        InlineKeyboardButton("🚫 Bloklash",          callback_data=f"ban_{user_id}")
+    )
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🚫 Bloklash", callback_data=f"ban_{user_id}")]
+        [ban_btn, InlineKeyboardButton("📜 Tarix", callback_data=f"hist_{user_id}")]
     ])
 
 
 def unban_button_inline(user_id: int) -> InlineKeyboardMarkup:
     """Bloklanganlar ro'yxatida tezkor ochish tugmasi"""
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data=f"unban_{user_id}")]
+        [
+            InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data=f"unban_{user_id}"),
+            InlineKeyboardButton("📜 Tarix",             callback_data=f"hist_{user_id}"),
+        ]
+    ])
+
+
+def admin_settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
+    """Admin dinamik sozlamalar paneli"""
+    rl_on = settings.get("enable_rate_limit", False)
+    rl_label = "🛡️ Spam himoya: 🟢 Yoqilgan" if rl_on else "🛡️ Spam himoya: 🔴 O'chirilgan"
+    start_h = settings.get("work_start_hour", 9)
+    end_h = settings.get("work_end_hour", 23)
+    hours_label = "24/7 (doim faol)" if (start_h == 0 and end_h == 24) else f"{start_h:02d}:00 – {end_h:02d}:00"
+
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(rl_label, callback_data="set_toggle_rl")],
+        [InlineKeyboardButton(f"🕐 Ish vaqti: {hours_label}", callback_data="set_work_hours")],
+        [InlineKeyboardButton("ℹ️ «Bot haqida» matnini tahrirlash", callback_data="set_about_menu")],
+    ])
+
+
+def admin_about_menu_keyboard(settings: dict) -> InlineKeyboardMarkup:
+    """«Bot haqida» matnini tillar bo'yicha tahrirlash"""
+    uz_mark = "✏️" if settings.get("about_uz") else "📄"
+    ru_mark = "✏️" if settings.get("about_ru") else "📄"
+    en_mark = "✏️" if settings.get("about_en") else "📄"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"{uz_mark} 🇺🇿 O'zbekcha matn", callback_data="set_about_uz")],
+        [InlineKeyboardButton(f"{ru_mark} 🇷🇺 Ruscha matn",    callback_data="set_about_ru")],
+        [InlineKeyboardButton(f"{en_mark} 🇬🇧 Inglizcha matn", callback_data="set_about_en")],
+        [InlineKeyboardButton("🔄 Standart matnga qaytarish", callback_data="set_about_reset")],
+        [InlineKeyboardButton("⬅️ Sozlamalarga qaytish",      callback_data="set_back")],
+    ])
+
+
+def broadcast_confirm_keyboard() -> InlineKeyboardMarkup:
+    """Broadcast tasdiqlash tugmalari"""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ Hammaga yuborish", callback_data="bc_confirm"),
+            InlineKeyboardButton("❌ Bekor qilish",     callback_data="bc_cancel"),
+        ]
+    ])
+
+
+def admin_cancel_inline() -> InlineKeyboardMarkup:
+    """Admin kiritish rejimini bekor qilish tugmasi"""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("❌ Bekor qilish", callback_data="admin_cancel_input")]
     ])

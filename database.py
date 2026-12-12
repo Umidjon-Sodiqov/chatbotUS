@@ -7,6 +7,8 @@ Kolleksiyalar:
   counters       — ticket raqami hisoblagichi (atomic auto-increment)
   rate_limits    — spam himoya
   admin_messages — admin xabarlarini user/ticket ga bog'lash
+  settings       — dinamik bot sozlamalari (rate limit, ish vaqti, bot haqida)
+  messages       — foydalanuvchi va admin suhbat tarixi
 """
 
 import logging
@@ -60,6 +62,7 @@ def init_db() -> None:
 
     db.rate_limits.create_index([("user_id", ASCENDING)], unique=True)
     db.admin_messages.create_index([("admin_msg_id", ASCENDING)], unique=True)
+    db.messages.create_index([("user_id", ASCENDING), ("created_at", DESCENDING)])
 
     logger.info("MongoDB ma'lumotlar bazasi tayyor | DB: %s", config.MONGODB_DB_NAME)
 
@@ -314,3 +317,94 @@ def save_admin_message(admin_msg_id: int, user_id: int, ticket_num: Optional[str
 def get_admin_message_target(admin_msg_id: int) -> Optional[dict]:
     """Admin Reply qilgan xabar qaysi user/ticketga tegishli ekanligini topadi"""
     return get_db().admin_messages.find_one({"admin_msg_id": admin_msg_id}, {"_id": 0})
+
+
+# ─── Faol (bloklanmagan) foydalanuvchilar (Broadcast uchun) ──────────────────
+
+def get_active_users() -> list[dict]:
+    """Bloklanmagan barcha foydalanuvchilar (admindan tashqari)"""
+    return list(
+        get_db().users.find(
+            {"is_banned": {"$ne": 1}, "user_id": {"$ne": config.ADMIN_ID}},
+            {"_id": 0},
+        ).sort("joined_at", DESCENDING)
+    )
+
+
+# ─── Dinamik sozlamalar (Settings) ───────────────────────────────────────────
+
+def _default_settings() -> dict:
+    return {
+        "enable_rate_limit": bool(config.ENABLE_RATE_LIMIT),
+        "work_start_hour": int(config.WORK_START_HOUR),
+        "work_end_hour": int(config.WORK_END_HOUR),
+        "about_uz": None,
+        "about_ru": None,
+        "about_en": None,
+    }
+
+
+def get_settings() -> dict:
+    """Botning joriy dinamik sozlamalarini qaytaradi (MongoDB + config default)"""
+    defaults = _default_settings()
+    doc = get_db().settings.find_one({"_id": "bot_settings"}, {"_id": 0})
+    if doc:
+        defaults.update(doc)
+    return defaults
+
+
+def update_setting(key: str, value) -> dict:
+    """Bitta sozlamani yangilaydi va to'liq sozlamalarni qaytaradi"""
+    get_db().settings.update_one(
+        {"_id": "bot_settings"},
+        {"$set": {key: value}},
+        upsert=True,
+    )
+    return get_settings()
+
+
+def update_settings_bulk(fields: dict) -> dict:
+    """Bir nechta sozlamani birdaniga yangilaydi"""
+    get_db().settings.update_one(
+        {"_id": "bot_settings"},
+        {"$set": fields},
+        upsert=True,
+    )
+    return get_settings()
+
+
+# ─── Suhbat tarixi (Chat History) ────────────────────────────────────────────
+
+def save_chat_message(
+    user_id: int,
+    sender: str,
+    msg_type: str,
+    content: str,
+    ticket_num: Optional[str] = None,
+) -> None:
+    """Foydalanuvchi yoki admin yuborgan xabarni tarixga saqlaydi"""
+    get_db().messages.insert_one({
+        "user_id": user_id,
+        "ticket_num": ticket_num,
+        "sender": sender,      # "user" | "admin"
+        "msg_type": msg_type,  # "text" | "photo" | "video" | "voice" | ...
+        "content": content,
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    })
+
+
+def get_chat_history(user_id: int, limit: int = 15) -> list[dict]:
+    """Foydalanuvchi bilan oxirgi `limit` ta xabarni xronologik tartibda qaytaradi"""
+    docs = list(
+        get_db().messages.find({"user_id": user_id}, {"_id": 0})
+        .sort([("created_at", DESCENDING), ("_id", DESCENDING)])
+        .limit(limit)
+    )
+    docs.reverse()
+    return docs
+
+
+def count_chat_messages(user_id: Optional[int] = None) -> int:
+    """Jami yoki bitta foydalanuvchining xabarlar soni"""
+    query = {"user_id": user_id} if user_id is not None else {}
+    return get_db().messages.count_documents(query)

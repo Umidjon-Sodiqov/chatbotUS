@@ -17,7 +17,7 @@ def is_rate_limited(user_id: int) -> bool:
     True  — bloklangan (ko'p xabar yuborgan)
     False — ruxsat bor
     """
-    if not getattr(config, "ENABLE_RATE_LIMIT", False):
+    if not db.get_settings().get("enable_rate_limit", False):
         return False
 
     now    = datetime.now()

@@ -13,10 +13,11 @@ Ishga tushirish:
     python bot.py
 """
 
+import asyncio
 import html
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from telegram import Update, Message
@@ -45,6 +46,10 @@ from keyboards import (
     admin_ticket_keyboard,
     admin_user_actions,
     unban_button_inline,
+    admin_settings_keyboard,
+    admin_about_menu_keyboard,
+    broadcast_confirm_keyboard,
+    admin_cancel_inline,
 )
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
@@ -99,13 +104,124 @@ def get_user_info(update: Update) -> dict:
     }
 
 
+TASHKENT_TZ = timezone(timedelta(hours=5))
+
+
 def is_working_hours() -> bool:
-    """Hozir ish vaqti ekanligini tekshiradi"""
-    now = datetime.now()
-    return (
-        now.weekday() in config.WORK_DAYS
-        and config.WORK_START_HOUR <= now.hour < config.WORK_END_HOUR
+    """Hozir ish vaqti ekanligini tekshiradi (Toshkent vaqti, MongoDB sozlamasi asosida)"""
+    settings = db.get_settings()
+    start_h = settings.get("work_start_hour", config.WORK_START_HOUR)
+    end_h   = settings.get("work_end_hour",   config.WORK_END_HOUR)
+
+    if start_h == 0 and end_h == 24:
+        return True
+
+    now = datetime.now(TASHKENT_TZ)
+    return now.weekday() in config.WORK_DAYS and start_h <= now.hour < end_h
+
+
+def _extract_message_summary(message: Message) -> tuple[str, str]:
+    """Xabarning turi va tarix uchun qisqa matnini ajratib oladi"""
+    if message.text:
+        return "text", message.text
+    caption = f" — {message.caption}" if message.caption else ""
+    if message.photo:
+        return "photo", f"[📸 Rasm]{caption}"
+    if message.video:
+        return "video", f"[🎥 Video]{caption}"
+    if message.voice:
+        return "voice", f"[🎙 Ovozli xabar]{caption}"
+    if message.audio:
+        return "audio", f"[🎵 Audio]{caption}"
+    if message.document:
+        fname = message.document.file_name or "fayl"
+        return "document", f"[📄 Fayl: {fname}]{caption}"
+    if message.sticker:
+        emoji = message.sticker.emoji or ""
+        return "sticker", f"[😄 Sticker {emoji}]".strip()
+    if message.video_note:
+        return "video_note", "[🔵 Video xabar]"
+    if message.location:
+        return "location", f"[📍 Lokatsiya: {message.location.latitude}, {message.location.longitude}]"
+    if message.contact:
+        return "contact", f"[📞 Kontakt: {message.contact.phone_number}]"
+    return "other", f"[📎 Media]{caption}"
+
+
+def _get_about_text(user_lang: str, user_id: int) -> str:
+    """«Bot haqida» matnini MongoDB sozlamasidan yoki standart matndan qaytaradi"""
+    settings = db.get_settings()
+    custom = settings.get(f"about_{user_lang}")
+    if custom:
+        return custom.replace("{user_id}", str(user_id))
+    return msg.get_text("BOT_INFO", lang=user_lang, user_id=user_id)
+
+
+def _format_settings_text(settings: dict) -> str:
+    """Admin sozlamalar paneli matnini formatlaydi"""
+    rl_status = (
+        f"🟢 Yoqilgan ({config.RATE_LIMIT_MAX} xabar / {config.RATE_LIMIT_SEC}s)"
+        if settings.get("enable_rate_limit")
+        else "🔴 O'chirilgan"
     )
+    start_h = settings.get("work_start_hour", config.WORK_START_HOUR)
+    end_h   = settings.get("work_end_hour",   config.WORK_END_HOUR)
+    work_hours = "24/7 (doim faol)" if (start_h == 0 and end_h == 24) else f"{start_h:02d}:00 – {end_h:02d}:00"
+
+    edited_langs = [
+        lbl for key, lbl in (("about_uz", "UZ"), ("about_ru", "RU"), ("about_en", "EN"))
+        if settings.get(key)
+    ]
+    about_status = f"✏️ Tahrirlangan ({', '.join(edited_langs)})" if edited_langs else "📄 Standart"
+
+    return msg.SETTINGS_HEADER.format(
+        rl_status=rl_status,
+        work_hours=work_hours,
+        about_status=about_status,
+    )
+
+
+async def _send_chat_history(
+    chat_id: int,
+    bot,
+    target_id: int,
+    limit: int = 15,
+) -> None:
+    """Foydalanuvchi bilan oxirgi suhbat tarixini adminga chiroyli qilib yuboradi"""
+    history = db.get_chat_history(target_id, limit=limit)
+    if not history:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=msg.HISTORY_EMPTY.format(user_id=target_id),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    user_db = db.get_user(target_id)
+    if user_db:
+        full_name = html.escape(msg.format_full_name(user_db.get("first_name"), user_db.get("last_name")))
+        username  = msg.format_username(user_db.get("username"))
+        header = f"📜 <b>Suhbat tarixi</b> — {full_name} ({username})\n🆔 <code>{target_id}</code> | Oxirgi {len(history)} ta xabar\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+    else:
+        header = f"📜 <b>Suhbat tarixi</b> | 🆔 <code>{target_id}</code> | Oxirgi {len(history)} ta xabar\n━━━━━━━━━━━━━━━━━━━━━\n\n"
+
+    text = header
+    for item in history:
+        who = "👨‍💻 <b>Siz</b>" if item["sender"] == "admin" else "👤 <b>User</b>"
+        tkt = f" <code>#{item['ticket_num']}</code>" if item.get("ticket_num") else ""
+        dt  = (item.get("created_at") or "")[:16]
+        body = html.escape(item.get("content") or "")
+        if len(body) > 400:
+            body = body[:400] + "…"
+        entry = f"{who}{tkt}  <i>({dt})</i>\n{body}\n\n"
+
+        if len(text) + len(entry) > 3800:
+            await bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML)
+            text = ""
+        text += entry
+
+    if text.strip():
+        await bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML)
 
 
 async def notify_admin_new_user(
@@ -388,7 +504,7 @@ async def bot_info_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     info = get_user_info(update)
     user_lang = info["lang"]
     await update.message.reply_text(
-        msg.get_text("BOT_INFO", lang=user_lang, user_id=info["user_id"]),
+        _get_about_text(user_lang, info["user_id"]),
         parse_mode=ParseMode.HTML,
     )
 
@@ -409,8 +525,8 @@ async def user_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    # ── 2. Rate limit? ──
-    if config.ENABLE_RATE_LIMIT and rl.is_rate_limited(info["user_id"]):
+    # ── 2. Rate limit? (MongoDB dinamik sozlamasi) ──
+    if rl.is_rate_limited(info["user_id"]):
         seconds = rl.seconds_until_reset(info["user_id"])
         await message.reply_text(
             msg.get_text("RATE_LIMITED", lang=user_lang, seconds=seconds),
@@ -418,14 +534,15 @@ async def user_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    # ── 3. Ish vaqti? ──
+    # ── 3. Ish vaqti? (MongoDB dinamik sozlamasi) ──
     if not is_working_hours():
+        settings = db.get_settings()
         await message.reply_text(
             msg.get_text(
                 "WORKING_HOURS_OFF",
                 lang=user_lang,
-                start=config.WORK_START_HOUR,
-                end=config.WORK_END_HOUR,
+                start=settings.get("work_start_hour", config.WORK_START_HOUR),
+                end=settings.get("work_end_hour", config.WORK_END_HOUR),
             ),
             parse_mode=ParseMode.HTML,
         )
@@ -434,6 +551,16 @@ async def user_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     ticket = db.get_user_active_ticket(info["user_id"])
     if not ticket:
         ticket = db.create_ticket(info["user_id"], "cat_question")
+
+    # ── 4.5. Suhbat tarixiga saqlash (MongoDB) ──
+    msg_type, msg_content = _extract_message_summary(message)
+    db.save_chat_message(
+        user_id=info["user_id"],
+        sender="user",
+        msg_type=msg_type,
+        content=msg_content,
+        ticket_num=ticket["ticket_num"],
+    )
 
     # ── 5. Adminga: foydalanuvchi ma'lumoti va xabarini bitta qilib yuborish ──
     lang_code = user_lang.upper()
@@ -578,13 +705,13 @@ async def admin_reply_handler(
     # ── Javob yuborish (foydalanuvchi tilida) ──
     reply_text = message.text or message.caption or ""
 
-    if reply_text:
+    if message.text:
         await context.bot.send_message(
             chat_id    = target_id,
             text       = msg.get_text(
                 "REPLY_FROM_ADMIN",
                 lang=target_lang,
-                reply_text=reply_text,
+                reply_text=html.escape(reply_text),
                 ticket_num=ticket_num,
             ),
             parse_mode = ParseMode.HTML,
@@ -596,6 +723,16 @@ async def admin_reply_handler(
             from_chat_id = message.chat_id,
             message_id   = message.message_id,
         )
+
+    # ── Suhbat tarixiga saqlash (MongoDB) ──
+    msg_type, msg_content = _extract_message_summary(message)
+    db.save_chat_message(
+        user_id=target_id,
+        sender="admin",
+        msg_type=msg_type,
+        content=msg_content,
+        ticket_num=ticket_num if ticket_num != "—" else None,
+    )
 
     # ── Ticket holatini yangilash ──
     if ticket_num and ticket_num != "—":
@@ -710,6 +847,160 @@ async def inline_button_handler(
             msg.UNBAN_CONFIRM.format(user_id=user_id),
             parse_mode=ParseMode.HTML,
         )
+
+    # ── Suhbat tarixi (inline tugma) ──
+    elif data.startswith("hist_"):
+        target_id = int(data[5:])
+        await _send_chat_history(query.message.chat_id, context.bot, target_id, limit=15)
+
+    # ── Admin kiritish rejimini bekor qilish ──
+    elif data == "admin_cancel_input":
+        context.user_data.pop("admin_mode", None)
+        context.user_data.pop("pending_broadcast", None)
+        try:
+            await query.edit_message_text("❌ Bekor qilindi.")
+        except Exception:
+            await query.message.reply_text("❌ Bekor qilindi.")
+
+    # ── Broadcast tasdiqlash / bekor qilish ──
+    elif data == "bc_cancel":
+        context.user_data.pop("admin_mode", None)
+        context.user_data.pop("pending_broadcast", None)
+        try:
+            await query.edit_message_text("❌ E'lon yuborish bekor qilindi.")
+        except Exception:
+            await query.message.reply_text("❌ E'lon yuborish bekor qilindi.")
+
+    elif data == "bc_confirm":
+        pending = context.user_data.pop("pending_broadcast", None)
+        context.user_data.pop("admin_mode", None)
+        if not pending:
+            try:
+                await query.edit_message_text("❌ Yuboriladigan xabar topilmadi. Qaytadan /broadcast bosing.")
+            except Exception:
+                pass
+            return
+
+        active_users = db.get_active_users()
+        total = len(active_users)
+        if total == 0:
+            try:
+                await query.edit_message_text("📭 Hozircha faol foydalanuvchi yo'q.")
+            except Exception:
+                pass
+            return
+
+        try:
+            await query.edit_message_text(f"⏳ E'lon yuborilmoqda... (0 / {total})")
+        except Exception:
+            pass
+
+        sent = 0
+        failed = 0
+        for u in active_users:
+            uid = u["user_id"]
+            try:
+                if pending.get("text_only") is not None:
+                    await context.bot.send_message(
+                        chat_id=uid,
+                        text=pending["text_only"],
+                    )
+                else:
+                    await context.bot.copy_message(
+                        chat_id=uid,
+                        from_chat_id=pending["chat_id"],
+                        message_id=pending["message_id"],
+                    )
+                sent += 1
+            except Exception as exc:
+                failed += 1
+                logger.debug("Broadcast yuborilmadi (%s): %s", uid, exc)
+            await asyncio.sleep(0.05)
+
+        report = msg.BROADCAST_REPORT.format(sent=sent, failed=failed, total=total)
+        try:
+            await query.edit_message_text(report, parse_mode=ParseMode.HTML)
+        except Exception:
+            await query.message.reply_text(report, parse_mode=ParseMode.HTML)
+        logger.info("Broadcast yakunlandi | Yetkazildi: %s | Xato: %s | Jami: %s", sent, failed, total)
+
+    # ── Dinamik sozlamalar (MongoDB) ──
+    elif data == "set_toggle_rl":
+        settings = db.get_settings()
+        new_val = not settings.get("enable_rate_limit", False)
+        settings = db.update_setting("enable_rate_limit", new_val)
+        try:
+            await query.edit_message_text(
+                _format_settings_text(settings),
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_settings_keyboard(settings),
+            )
+        except Exception:
+            pass
+
+    elif data == "set_work_hours":
+        context.user_data["admin_mode"] = "awaiting_work_hours"
+        settings = db.get_settings()
+        start_h = settings.get("work_start_hour", config.WORK_START_HOUR)
+        end_h   = settings.get("work_end_hour",   config.WORK_END_HOUR)
+        await query.message.reply_text(
+            f"🕐 <b>Ish vaqtini o'zgartirish</b> (Toshkent, UTC+5)\n\n"
+            f"Hozirgi vaqt: <b>{start_h:02d}:00 – {end_h:02d}:00</b>\n\n"
+            f"Yangi vaqtni <code>9-23</code> ko'rinishida yuboring.\n"
+            f"💡 24/7 (har doim faol) qilish uchun: <code>0-24</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_cancel_inline(),
+        )
+
+    elif data == "set_about_menu":
+        settings = db.get_settings()
+        try:
+            await query.edit_message_text(
+                "ℹ️ <b>«Bot haqida» matnini tahrirlash</b>\n\n"
+                "Qaysi tildagi matnni o'zgartirmoqchisiz?\n"
+                "<i>(✏️ = tahrirlangan, 📄 = standart matn)</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_about_menu_keyboard(settings),
+            )
+        except Exception:
+            pass
+
+    elif data in ("set_about_uz", "set_about_ru", "set_about_en"):
+        lang_code = data.split("_")[-1]
+        lang_label = msg.LANG_NAMES.get(lang_code, lang_code.upper())
+        context.user_data["admin_mode"] = f"awaiting_about_{lang_code}"
+        current = _get_about_text(lang_code, config.ADMIN_ID)
+        await query.message.reply_text(
+            f"✏️ <b>«Bot haqida» matni ({lang_label})</b>\n\n"
+            f"<b>Hozirgi matn:</b>\n{current}\n\n"
+            f"━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Yangi matnni yuboring (xohlasangiz <code>{{user_id}}</code> yozsangiz, foydalanuvchi ID si chiqadi):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_cancel_inline(),
+        )
+
+    elif data == "set_about_reset":
+        settings = db.update_settings_bulk({"about_uz": None, "about_ru": None, "about_en": None})
+        try:
+            await query.edit_message_text(
+                "✅ «Bot haqida» matnlari standart holatga qaytarildi!\n\n"
+                + _format_settings_text(settings),
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_settings_keyboard(settings),
+            )
+        except Exception:
+            pass
+
+    elif data == "set_back":
+        settings = db.get_settings()
+        try:
+            await query.edit_message_text(
+                _format_settings_text(settings),
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_settings_keyboard(settings),
+            )
+        except Exception:
+            pass
 
 
 # ─── Admin buyruqlari ─────────────────────────────────────────────────────────
@@ -897,22 +1188,92 @@ async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not is_admin(update.effective_user.id):
         return
 
-    all_users    = db.get_all_users()
-    total_users  = len(all_users)
-    banned       = sum(1 for u in all_users if u["is_banned"])
-    ticket_stats = db.count_tickets_by_status()
+    all_users      = db.get_all_users()
+    total_users    = len(all_users)
+    banned         = sum(1 for u in all_users if u["is_banned"])
+    ticket_stats   = db.count_tickets_by_status()
+    total_messages = db.count_chat_messages()
 
     await update.message.reply_text(
         msg.STATS_MESSAGE.format(
-            total_users = total_users,
-            banned      = banned,
-            total_tickets = sum(ticket_stats.values()),
-            pending     = ticket_stats.get("pending",  0),
-            answered    = ticket_stats.get("answered", 0),
-            closed      = ticket_stats.get("closed",   0),
+            total_users    = total_users,
+            banned         = banned,
+            total_tickets  = sum(ticket_stats.values()),
+            pending        = ticket_stats.get("pending",  0),
+            answered       = ticket_stats.get("answered", 0),
+            closed         = ticket_stats.get("closed",   0),
+            total_messages = total_messages,
         ),
         parse_mode=ParseMode.HTML,
     )
+
+
+async def broadcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/broadcast [matn] — barcha faol foydalanuvchilarga e'lon yuborish"""
+    if not is_admin(update.effective_user.id):
+        return
+
+    active_users = db.get_active_users()
+    count = len(active_users)
+    if count == 0:
+        await update.message.reply_text("📭 Hozircha faol foydalanuvchi yo'q.")
+        return
+
+    # Agar /broadcast <matn> shaklida yozilgan bo'lsa — darhol tasdiqlash so'raydi
+    if context.args:
+        raw_text = update.message.text.split(None, 1)[1].strip()
+        context.user_data["admin_mode"] = None
+        context.user_data["pending_broadcast"] = {"text_only": raw_text}
+        await update.message.reply_text(
+            f"📝 <b>Ko'rinishi:</b>\n\n{html.escape(raw_text)}\n\n"
+            + msg.BROADCAST_CONFIRM.format(count=count),
+            parse_mode=ParseMode.HTML,
+            reply_markup=broadcast_confirm_keyboard(),
+        )
+        return
+
+    context.user_data["admin_mode"] = "awaiting_broadcast"
+    context.user_data.pop("pending_broadcast", None)
+    await update.message.reply_text(
+        msg.BROADCAST_PROMPT.format(count=count),
+        parse_mode=ParseMode.HTML,
+        reply_markup=admin_cancel_inline(),
+    )
+
+
+async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/settings — bot sozlamalarini Telegram ichidan boshqarish"""
+    if not is_admin(update.effective_user.id):
+        return
+
+    context.user_data.pop("admin_mode", None)
+    settings = db.get_settings()
+    await update.message.reply_text(
+        _format_settings_text(settings),
+        parse_mode=ParseMode.HTML,
+        reply_markup=admin_settings_keyboard(settings),
+    )
+
+
+async def history_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/history <user_id> [limit] — foydalanuvchi bilan suhbat tarixi"""
+    if not is_admin(update.effective_user.id):
+        return
+
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text(
+            "❌ Foydalanish: <code>/history &lt;user_id&gt;</code>\n"
+            "Masalan: <code>/history 123456789</code> yoki <code>/history 123456789 30</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    target_id = int(context.args[0])
+    limit = 15
+    if len(context.args) > 1 and context.args[1].isdigit():
+        limit = max(1, min(50, int(context.args[1])))
+
+    await _send_chat_history(update.message.chat_id, context.bot, target_id, limit=limit)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -926,7 +1287,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     else:
         info = get_user_info(update)
         await update.message.reply_text(
-            msg.get_text("BOT_INFO", lang=info["lang"], user_id=update.effective_user.id),
+            _get_about_text(info["lang"], update.effective_user.id),
             parse_mode=ParseMode.HTML,
         )
 
@@ -940,15 +1301,90 @@ async def admin_message_dispatcher(
     message = update.message
     text    = message.text or ""
 
-    if text == "📋 Ochiq murojaatlar":
-        await open_tickets_command(update, context)
-    elif text == "👥 Foydalanuvchilar":
-        await users_command(update, context)
-    elif text == "🚫 Bloklanganlar":
-        await banned_command(update, context)
-    elif text == "📊 Statistika":
-        await stats_command(update, context)
-    elif message.reply_to_message:
+    # ── Menyu tugmalari har doim ustuvor (kiritish rejimini ham tozalaydi) ──
+    admin_menu_map = {
+        "📋 Ochiq murojaatlar": open_tickets_command,
+        "👥 Foydalanuvchilar":  users_command,
+        "🚫 Bloklanganlar":     banned_command,
+        "📊 Statistika":        stats_command,
+        "📢 E'lon yuborish":    broadcast_command,
+        "⚙️ Sozlamalar":        settings_command,
+    }
+    if text in admin_menu_map:
+        context.user_data.pop("admin_mode", None)
+        context.user_data.pop("pending_broadcast", None)
+        await admin_menu_map[text](update, context)
+        return
+
+    # ── Admin interaktiv kiritish rejimlari (broadcast / settings) ──
+    admin_mode = context.user_data.get("admin_mode")
+
+    if admin_mode == "awaiting_broadcast":
+        active_users = db.get_active_users()
+        context.user_data["admin_mode"] = None
+        context.user_data["pending_broadcast"] = {
+            "chat_id": message.chat_id,
+            "message_id": message.message_id,
+        }
+        await message.reply_text(
+            msg.BROADCAST_CONFIRM.format(count=len(active_users)),
+            parse_mode=ParseMode.HTML,
+            reply_markup=broadcast_confirm_keyboard(),
+        )
+        return
+
+    if admin_mode == "awaiting_work_hours":
+        match = re.match(r"^\s*(\d{1,2})(?::00)?\s*[-–]\s*(\d{1,2})(?::00)?\s*$", text)
+        if not match:
+            await message.reply_text(
+                "❌ Noto'g'ri format! Masalan <code>9-23</code> yoki <code>0-24</code> deb yozing.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_cancel_inline(),
+            )
+            return
+        start_h, end_h = int(match.group(1)), int(match.group(2))
+        if not (0 <= start_h <= 23 and 1 <= end_h <= 24 and start_h < end_h):
+            await message.reply_text(
+                "❌ Soatlar 0–23 va 1–24 oralig'ida hamda boshlanish < tugash bo'lishi kerak.\n"
+                "Masalan: <code>9-23</code> yoki <code>0-24</code>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_cancel_inline(),
+            )
+            return
+
+        context.user_data.pop("admin_mode", None)
+        settings = db.update_settings_bulk({
+            "work_start_hour": start_h,
+            "work_end_hour": end_h,
+        })
+        await message.reply_text(
+            "✅ Ish vaqti saqlandi!\n\n" + _format_settings_text(settings),
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_settings_keyboard(settings),
+        )
+        return
+
+    if admin_mode and admin_mode.startswith("awaiting_about_"):
+        if not text.strip():
+            await message.reply_text(
+                "❌ Iltimos, matn ko'rinishida yuboring.",
+                reply_markup=admin_cancel_inline(),
+            )
+            return
+
+        lang_code = admin_mode.split("_")[-1]
+        context.user_data.pop("admin_mode", None)
+        safe_text = html.escape(text.strip())
+        settings = db.update_setting(f"about_{lang_code}", safe_text)
+        await message.reply_text(
+            f"✅ «Bot haqida» matni ({lang_code.upper()}) yangilandi!\n\n"
+            + _format_settings_text(settings),
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_settings_keyboard(settings),
+        )
+        return
+
+    if message.reply_to_message:
         await admin_reply_handler(update, context)
 
 
@@ -1001,13 +1437,16 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("help",  help_command))
 
     # ── Admin buyruqlari ──
-    app.add_handler(CommandHandler("open",   open_tickets_command))
-    app.add_handler(CommandHandler("close",  close_command))
-    app.add_handler(CommandHandler("users",  users_command))
-    app.add_handler(CommandHandler("banned", banned_command))
-    app.add_handler(CommandHandler("ban",    ban_command))
-    app.add_handler(CommandHandler("unban",  unban_command))
-    app.add_handler(CommandHandler("stats",  stats_command))
+    app.add_handler(CommandHandler("open",      open_tickets_command))
+    app.add_handler(CommandHandler("close",     close_command))
+    app.add_handler(CommandHandler("users",     users_command))
+    app.add_handler(CommandHandler("banned",    banned_command))
+    app.add_handler(CommandHandler("ban",       ban_command))
+    app.add_handler(CommandHandler("unban",     unban_command))
+    app.add_handler(CommandHandler("stats",     stats_command))
+    app.add_handler(CommandHandler("broadcast", broadcast_command))
+    app.add_handler(CommandHandler("settings",  settings_command))
+    app.add_handler(CommandHandler("history",   history_command))
 
     # ── Kontakt ──
     app.add_handler(MessageHandler(filters.CONTACT, contact_handler))
@@ -1015,7 +1454,7 @@ def build_application() -> Application:
     # ── Inline tugmalar (kategoriya + til + admin amallar) ──
     app.add_handler(CallbackQueryHandler(inline_button_handler))
 
-    # ── Admin xabarlari (menyu + reply) ──
+    # ── Admin xabarlari (menyu + reply + interaktiv kiritish) ──
     app.add_handler(
         MessageHandler(
             filters.User(config.ADMIN_ID) & ~filters.COMMAND,
@@ -1055,13 +1494,17 @@ def main() -> None:
         logger.info("Self-ping o'chirilgan (RENDER_URL .env da yo'q)")
 
     app = build_application()
+    settings = db.get_settings()
 
     logger.info("Bot ishga tushdi | Admin ID: %s", config.ADMIN_ID)
-    logger.info("Ish vaqti: %s:00 – %s:00", config.WORK_START_HOUR, config.WORK_END_HOUR)
-    rl_info = f"{config.RATE_LIMIT_MAX} xabar / {config.RATE_LIMIT_SEC}s" if config.ENABLE_RATE_LIMIT else "O'chirilgan (Disabled)"
+    logger.info("Ish vaqti: %s:00 – %s:00", settings["work_start_hour"], settings["work_end_hour"])
+    rl_info = (
+        f"{config.RATE_LIMIT_MAX} xabar / {config.RATE_LIMIT_SEC}s"
+        if settings["enable_rate_limit"]
+        else "O'chirilgan (Disabled)"
+    )
     logger.info("Rate limit: %s", rl_info)
     logger.info("To'xtatish uchun: Ctrl+C")
-
 
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
@@ -1070,7 +1513,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    import asyncio
     # Python 3.12+ da asyncio.get_event_loop() avtomatik loop yaratmaydi.
     # PTB run_polling() ichida get_event_loop() ishlatadi — shuning uchun
     # oldindan yangi loop yaratib, uni joriy thread ga o'rnatamiz.

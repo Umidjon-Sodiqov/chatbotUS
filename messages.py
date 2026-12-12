@@ -364,6 +364,8 @@ STATS_MESSAGE = """
   🟡 Kutilmoqda: <b>{pending}</b>
   🟢 Javob berilgan: <b>{answered}</b>
   ⚫ Yopilgan: <b>{closed}</b>
+
+💬 Saqlangan xabarlar: <b>{total_messages}</b>
 """.strip()
 
 ADMIN_HELP = """
@@ -373,6 +375,9 @@ ADMIN_HELP = """
 /users — Foydalanuvchilar ro'yxati
 /banned — Bloklangan foydalanuvchilar
 /stats — Statistika
+/broadcast — Hammaga e'lon yuborish
+/settings — Bot sozlamalari (spam, ish vaqti, matn)
+/history &lt;user_id&gt; — Suhbat tarixini ko'rish
 /close &lt;TKT-001&gt; — Murojaatni yopish
 /ban &lt;user_id&gt; — Bloklash
 /unban &lt;user_id&gt; — Blokdan chiqarish
@@ -380,6 +385,41 @@ ADMIN_HELP = """
 
 💡 <b>Javob berish:</b> Xabarga <b>Reply</b> qiling.
 """.strip()
+
+BROADCAST_PROMPT = """
+📢 <b>Hammaga e'lon yuborish</b>
+
+Barcha faol foydalanuvchilarga (<b>{count} ta</b>) yubormoqchi bo'lgan xabaringizni jo'nating.
+
+📌 Matn, rasm, video, ovozli xabar yoki fayl yuborishingiz mumkin.
+""".strip()
+
+BROADCAST_CONFIRM = """
+📢 <b>E'lonni tasdiqlang</b>
+
+Yuqoridagi xabar <b>{count} ta</b> faol foydalanuvchiga yuboriladi.
+Davom etamizmi?
+""".strip()
+
+BROADCAST_REPORT = """
+📢 <b>E'lon yuborish yakunlandi!</b>
+
+✅ Yetkazildi: <b>{sent}</b>
+❌ Yetkazilmadi (botni bloklagan): <b>{failed}</b>
+👥 Jami urindi: <b>{total}</b>
+""".strip()
+
+SETTINGS_HEADER = """
+⚙️ <b>Bot sozlamalari</b>
+
+🛡️ Spam himoya (Rate limit): <b>{rl_status}</b>
+🕐 Ish vaqti (Toshkent, UTC+5): <b>{work_hours}</b>
+ℹ️ «Bot haqida» matni: <b>{about_status}</b>
+
+O'zgartirish uchun pastdagi tugmalardan foydalaning:
+""".strip()
+
+HISTORY_EMPTY = "📭 Ushbu foydalanuvchi (<code>{user_id}</code>) bilan hali saqlangan suhbat tarixi yo'q."
 
 
 # ─── Yordamchi funksiyalar ────────────────────────────────────────────────────
