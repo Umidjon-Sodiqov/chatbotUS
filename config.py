@@ -16,6 +16,9 @@ BOT_TOKEN: str = os.getenv("BOT_TOKEN", "")
 # Admin Telegram ID — barcha xabarlar shunga boradi
 ADMIN_ID: int = int(os.getenv("ADMIN_ID", "0"))
 
+# Foydalanuvchilarga boradigan javob tepasida ko'rinadigan ism
+ADMIN_NAME: str = os.getenv("ADMIN_NAME", "Umidjon")
+
 # ─── MongoDB sozlamalari ──────────────────────────────────────────────────────
 
 # MongoDB Atlas ulanish manzili (Connection String)

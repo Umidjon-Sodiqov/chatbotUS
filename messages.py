@@ -5,6 +5,9 @@ Formatlash: HTML (parse_mode=HTML)
 """
 
 from typing import Optional
+import html
+
+import config
 
 
 # ─── Tillar ───────────────────────────────────────────────────────────────────
@@ -144,17 +147,17 @@ TEXTS = {
 
     "REPLY_FROM_ADMIN": {
         "uz": (
-            "✉️ <b>Yangi xabar</b>{ticket_badge}\n\n"
+            "✉️ <b>{admin_name}</b>{ticket_badge}\n\n"
             "<blockquote>{reply_text}</blockquote>\n\n"
             "<i>💬 Javob berish uchun shu yerga yozing</i>"
         ),
         "ru": (
-            "✉️ <b>Новое сообщение</b>{ticket_badge}\n\n"
+            "✉️ <b>{admin_name}</b>{ticket_badge}\n\n"
             "<blockquote>{reply_text}</blockquote>\n\n"
             "<i>💬 Напишите сюда, чтобы ответить</i>"
         ),
         "en": (
-            "✉️ <b>New message</b>{ticket_badge}\n\n"
+            "✉️ <b>{admin_name}</b>{ticket_badge}\n\n"
             "<blockquote>{reply_text}</blockquote>\n\n"
             "<i>💬 Type here to reply</i>"
         ),
@@ -471,6 +474,7 @@ def format_admin_reply(reply_text: str, lang: str = "uz", ticket_num: Optional[s
     return get_text(
         "REPLY_FROM_ADMIN",
         lang=lang,
+        admin_name=html.escape(config.ADMIN_NAME),
         ticket_badge=badge,
         reply_text=reply_text,
     )
