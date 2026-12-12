@@ -1,94 +1,67 @@
 """
-database.py — SQLite bilan foydalanuvchilar va ticketlarni boshqarish
+database.py — MongoDB (Atlas) bilan foydalanuvchilar va ticketlarni boshqarish
 
-Jadvallar:
-  users       — foydalanuvchilar
-  tickets     — murojaatlar (#TKT-001 ...)
-  rate_limits — spam himoya
+Kolleksiyalar:
+  users          — foydalanuvchilar
+  tickets        — murojaatlar (#TKT-001 ...)
+  counters       — ticket raqami hisoblagichi (atomic auto-increment)
+  rate_limits    — spam himoya
+  admin_messages — admin xabarlarini user/ticket ga bog'lash
 """
 
-import sqlite3
 import logging
 from datetime import datetime
 from typing import Optional
 
+import certifi
+from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
+from pymongo.database import Database
+
+import config
+
 logger = logging.getLogger(__name__)
 
-DB_PATH = "support_bot.db"
+_client: Optional[MongoClient] = None
+_db: Optional[Database] = None
 
 
 # ─── Ulanish ──────────────────────────────────────────────────────────────────
 
-def get_connection() -> sqlite3.Connection:
-    """SQLite ulanish qaytaradi"""
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+def get_db() -> Database:
+    """MongoDB baza obyektini qaytaradi (singleton)"""
+    global _client, _db
+    if _db is None:
+        _client = MongoClient(
+            config.MONGODB_URI,
+            tlsCAFile=certifi.where(),
+            serverSelectionTimeoutMS=10000,
+            connectTimeoutMS=10000,
+            retryWrites=True,
+        )
+        _db = _client[config.MONGODB_DB_NAME]
+    return _db
 
 
-# ─── Jadvallarni yaratish ─────────────────────────────────────────────────────
+# ─── Indekslar va tekshiruv ───────────────────────────────────────────────────
 
 def init_db() -> None:
-    """Ma'lumotlar bazasini yaratadi (birinchi ishga tushirishda)"""
-    with get_connection() as conn:
+    """MongoDB ulanishini tekshiradi va kerakli indekslarni yaratadi"""
+    db = get_db()
+    # Ulanishni darhol tekshirish
+    db.client.admin.command("ping")
 
-        # Foydalanuvchilar
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id     INTEGER PRIMARY KEY,
-                username    TEXT,
-                first_name  TEXT,
-                last_name   TEXT,
-                phone       TEXT,
-                state       TEXT DEFAULT 'idle',
-                lang        TEXT DEFAULT 'uz',
-                is_banned   INTEGER DEFAULT 0,
-                joined_at   TEXT DEFAULT (datetime('now'))
-            )
-        """)
+    db.users.create_index([("user_id", ASCENDING)], unique=True)
+    db.users.create_index([("is_banned", ASCENDING), ("joined_at", DESCENDING)])
 
-        # Eski bazaga ustun qo'shish (migratsiya)
-        try:
-            conn.execute("ALTER TABLE users ADD COLUMN lang TEXT DEFAULT 'uz'")
-        except sqlite3.OperationalError:
-            pass
+    db.tickets.create_index([("ticket_num", ASCENDING)], unique=True)
+    db.tickets.create_index([("ticket_id", ASCENDING)], unique=True)
+    db.tickets.create_index([("user_id", ASCENDING), ("status", ASCENDING), ("created_at", DESCENDING)])
+    db.tickets.create_index([("status", ASCENDING), ("created_at", ASCENDING)])
 
-        # Ticketlar
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS tickets (
-                ticket_id    INTEGER PRIMARY KEY AUTOINCREMENT,
-                ticket_num   TEXT UNIQUE,
-                user_id      INTEGER,
-                category     TEXT,
-                status       TEXT DEFAULT 'pending',
-                created_at   TEXT,
-                updated_at   TEXT,
-                closed_at    TEXT,
-                FOREIGN KEY (user_id) REFERENCES users(user_id)
-            )
-        """)
+    db.rate_limits.create_index([("user_id", ASCENDING)], unique=True)
+    db.admin_messages.create_index([("admin_msg_id", ASCENDING)], unique=True)
 
-        # Rate limit
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS rate_limits (
-                user_id      INTEGER PRIMARY KEY,
-                msg_count    INTEGER DEFAULT 0,
-                window_start TEXT
-            )
-        """)
-
-        # Admin xabarlarini user/ticket ga bog'lash
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS admin_messages (
-                admin_msg_id INTEGER PRIMARY KEY,
-                user_id      INTEGER,
-                ticket_num   TEXT,
-                created_at   TEXT DEFAULT (datetime('now'))
-            )
-        """)
-
-        conn.commit()
-    logger.info("Ma'lumotlar bazasi tayyor")
+    logger.info("MongoDB ma'lumotlar bazasi tayyor | DB: %s", config.MONGODB_DB_NAME)
 
 
 # ─── Foydalanuvchilar ─────────────────────────────────────────────────────────
@@ -105,271 +78,239 @@ def upsert_user(
     Foydalanuvchini qo'shadi yoki yangilaydi.
     Returns True — yangi foydalanuvchi.
     """
-    with get_connection() as conn:
-        existing = conn.execute(
-            "SELECT user_id, lang FROM users WHERE user_id = ?", (user_id,)
-        ).fetchone()
+    db = get_db()
+    existing = db.users.find_one({"user_id": user_id}, {"_id": 1})
 
-        if existing:
-            conn.execute(
-                """
-                UPDATE users
-                SET username = ?, first_name = ?, last_name = ?,
-                    phone = COALESCE(?, phone),
-                    lang = COALESCE(?, lang)
-                WHERE user_id = ?
-                """,
-                (username, first_name, last_name, phone, lang, user_id),
-            )
-            conn.commit()
-            return False
-        else:
-            conn.execute(
-                """
-                INSERT INTO users
-                    (user_id, username, first_name, last_name, phone, lang, joined_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (user_id, username, first_name, last_name, phone, lang,
-                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-            )
-            conn.commit()
-            return True
+    if existing:
+        update_fields = {
+            "username": username,
+            "first_name": first_name,
+            "last_name": last_name,
+        }
+        if phone is not None:
+            update_fields["phone"] = phone
+        if lang is not None:
+            update_fields["lang"] = lang
+
+        db.users.update_one({"user_id": user_id}, {"$set": update_fields})
+        return False
+
+    db.users.insert_one({
+        "user_id": user_id,
+        "username": username,
+        "first_name": first_name,
+        "last_name": last_name,
+        "phone": phone,
+        "state": "idle",
+        "lang": lang or "uz",
+        "is_banned": 0,
+        "joined_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    return True
 
 
 def set_user_lang(user_id: int, lang: str) -> None:
     """Foydalanuvchi tilini saqlaydi"""
-    with get_connection() as conn:
-        conn.execute("UPDATE users SET lang = ? WHERE user_id = ?", (lang, user_id))
-        conn.commit()
+    get_db().users.update_one({"user_id": user_id}, {"$set": {"lang": lang}})
 
 
 def get_user_lang(user_id: int) -> str:
     """Foydalanuvchi tilini qaytaradi (uz, ru, en)"""
-    with get_connection() as conn:
-        row = conn.execute("SELECT lang FROM users WHERE user_id = ?", (user_id,)).fetchone()
-        if row and row["lang"]:
-            return row["lang"]
-        return "uz"
+    doc = get_db().users.find_one({"user_id": user_id}, {"lang": 1})
+    if doc and doc.get("lang"):
+        return doc["lang"]
+    return "uz"
 
 
 def update_phone(user_id: int, phone: str) -> None:
     """Telefon raqamini yangilaydi"""
-    with get_connection() as conn:
-        conn.execute(
-            "UPDATE users SET phone = ? WHERE user_id = ?", (phone, user_id)
-        )
-        conn.commit()
+    get_db().users.update_one({"user_id": user_id}, {"$set": {"phone": phone}})
 
 
 def set_user_state(user_id: int, state: str) -> None:
     """Foydalanuvchi holatini yangilaydi: idle | selecting_category | chatting"""
-    with get_connection() as conn:
-        conn.execute(
-            "UPDATE users SET state = ? WHERE user_id = ?", (state, user_id)
-        )
-        conn.commit()
+    get_db().users.update_one({"user_id": user_id}, {"$set": {"state": state}})
 
 
-def get_user(user_id: int) -> Optional[sqlite3.Row]:
-    with get_connection() as conn:
-        return conn.execute(
-            "SELECT * FROM users WHERE user_id = ?", (user_id,)
-        ).fetchone()
+def get_user(user_id: int) -> Optional[dict]:
+    return get_db().users.find_one({"user_id": user_id}, {"_id": 0})
 
 
 def is_banned(user_id: int) -> bool:
-    with get_connection() as conn:
-        row = conn.execute(
-            "SELECT is_banned FROM users WHERE user_id = ?", (user_id,)
-        ).fetchone()
-        return bool(row and row["is_banned"])
+    doc = get_db().users.find_one({"user_id": user_id}, {"is_banned": 1})
+    return bool(doc and doc.get("is_banned"))
 
 
 def set_ban(user_id: int, banned: bool) -> None:
-    with get_connection() as conn:
-        conn.execute(
-            "UPDATE users SET is_banned = ? WHERE user_id = ?",
-            (int(banned), user_id),
-        )
-        conn.commit()
+    get_db().users.update_one(
+        {"user_id": user_id},
+        {"$set": {"is_banned": int(banned)}},
+    )
 
 
-def get_banned_users() -> list:
+def get_banned_users() -> list[dict]:
     """Barcha bloklangan foydalanuvchilar ro'yxati"""
-    with get_connection() as conn:
-        return conn.execute(
-            "SELECT * FROM users WHERE is_banned = 1 ORDER BY joined_at DESC"
-        ).fetchall()
+    return list(
+        get_db().users.find({"is_banned": 1}, {"_id": 0}).sort("joined_at", DESCENDING)
+    )
 
 
-def get_all_users() -> list:
-    with get_connection() as conn:
-        return conn.execute(
-            "SELECT * FROM users ORDER BY joined_at DESC"
-        ).fetchall()
+def get_all_users() -> list[dict]:
+    return list(
+        get_db().users.find({}, {"_id": 0}).sort("joined_at", DESCENDING)
+    )
 
 
 def count_users() -> int:
-    with get_connection() as conn:
-        row = conn.execute("SELECT COUNT(*) as cnt FROM users").fetchone()
-        return row["cnt"] if row else 0
+    return get_db().users.count_documents({})
 
 
 # ─── Ticketlar ────────────────────────────────────────────────────────────────
 
-def _next_ticket_number() -> str:
-    """Keyingi ticket raqamini yaratadi: TKT-001, TKT-002 ..."""
-    with get_connection() as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) as cnt FROM tickets"
-        ).fetchone()
-        num = (row["cnt"] if row else 0) + 1
-        return f"TKT-{num:03d}"
+def _next_ticket_id() -> int:
+    """Atomic auto-increment ticket ID qaytaradi"""
+    doc = get_db().counters.find_one_and_update(
+        {"_id": "ticket_id"},
+        {"$inc": {"seq": 1}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    return int(doc["seq"])
 
 
-def create_ticket(user_id: int, category: str) -> sqlite3.Row:
+def create_ticket(user_id: int, category: str) -> dict:
     """Yangi ticket yaratadi va qaytaradi"""
-    ticket_num = _next_ticket_number()
+    ticket_id = _next_ticket_id()
+    ticket_num = f"TKT-{ticket_id:03d}"
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    with get_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO tickets (ticket_num, user_id, category, status, created_at, updated_at)
-            VALUES (?, ?, ?, 'pending', ?, ?)
-            """,
-            (ticket_num, user_id, category, now, now),
-        )
-        conn.commit()
-        return conn.execute(
-            "SELECT * FROM tickets WHERE ticket_num = ?", (ticket_num,)
-        ).fetchone()
+    doc = {
+        "ticket_id": ticket_id,
+        "ticket_num": ticket_num,
+        "user_id": user_id,
+        "category": category,
+        "status": "pending",
+        "created_at": now,
+        "updated_at": now,
+        "closed_at": None,
+    }
+    get_db().tickets.insert_one(doc.copy())
+    return doc
 
 
-def get_ticket(ticket_num: str) -> Optional[sqlite3.Row]:
+def get_ticket(ticket_num: str) -> Optional[dict]:
     """Ticket raqami bo'yicha qidiradi"""
-    with get_connection() as conn:
-        return conn.execute(
-            "SELECT * FROM tickets WHERE ticket_num = ?", (ticket_num,)
-        ).fetchone()
+    return get_db().tickets.find_one({"ticket_num": ticket_num}, {"_id": 0})
 
 
-def get_ticket_by_id(ticket_id: int) -> Optional[sqlite3.Row]:
-    with get_connection() as conn:
-        return conn.execute(
-            "SELECT * FROM tickets WHERE ticket_id = ?", (ticket_id,)
-        ).fetchone()
+def get_ticket_by_id(ticket_id: int) -> Optional[dict]:
+    return get_db().tickets.find_one({"ticket_id": ticket_id}, {"_id": 0})
 
 
-def get_user_active_ticket(user_id: int) -> Optional[sqlite3.Row]:
+def get_user_active_ticket(user_id: int) -> Optional[dict]:
     """Foydalanuvchining oxirgi ochiq ticketini qaytaradi"""
-    with get_connection() as conn:
-        return conn.execute(
-            """
-            SELECT * FROM tickets
-            WHERE user_id = ? AND status IN ('pending', 'answered')
-            ORDER BY created_at DESC LIMIT 1
-            """,
-            (user_id,),
-        ).fetchone()
+    return get_db().tickets.find_one(
+        {"user_id": user_id, "status": {"$in": ["pending", "answered"]}},
+        {"_id": 0},
+        sort=[("created_at", DESCENDING)],
+    )
 
 
-def get_user_tickets(user_id: int, limit: int = 5) -> list:
+def get_user_tickets(user_id: int, limit: int = 5) -> list[dict]:
     """Foydalanuvchining so'nggi ticketlari"""
-    with get_connection() as conn:
-        return conn.execute(
-            """
-            SELECT * FROM tickets WHERE user_id = ?
-            ORDER BY created_at DESC LIMIT ?
-            """,
-            (user_id, limit),
-        ).fetchall()
+    return list(
+        get_db().tickets.find({"user_id": user_id}, {"_id": 0})
+        .sort("created_at", DESCENDING)
+        .limit(limit)
+    )
 
 
 def update_ticket_status(ticket_num: str, status: str) -> None:
     """Ticket holatini yangilaydi: pending | answered | closed"""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    closed_at = now if status == "closed" else None
+    update_fields = {"status": status, "updated_at": now}
+    if status == "closed":
+        update_fields["closed_at"] = now
 
-    with get_connection() as conn:
-        conn.execute(
-            """
-            UPDATE tickets
-            SET status = ?, updated_at = ?, closed_at = COALESCE(?, closed_at)
-            WHERE ticket_num = ?
-            """,
-            (status, now, closed_at, ticket_num),
-        )
-        conn.commit()
+    get_db().tickets.update_one(
+        {"ticket_num": ticket_num},
+        {"$set": update_fields},
+    )
 
 
-def get_open_tickets() -> list:
-    """Barcha ochiq (pending/answered) ticketlar"""
-    with get_connection() as conn:
-        return conn.execute(
-            """
-            SELECT t.*, u.username, u.first_name, u.last_name
-            FROM tickets t
-            JOIN users u ON t.user_id = u.user_id
-            WHERE t.status IN ('pending', 'answered')
-            ORDER BY t.created_at ASC
-            """
-        ).fetchall()
+def get_open_tickets() -> list[dict]:
+    """Barcha ochiq (pending/answered) ticketlar foydalanuvchi ma'lumotlari bilan"""
+    pipeline = [
+        {"$match": {"status": {"$in": ["pending", "answered"]}}},
+        {"$sort": {"created_at": ASCENDING}},
+        {
+            "$lookup": {
+                "from": "users",
+                "localField": "user_id",
+                "foreignField": "user_id",
+                "as": "user_info",
+            }
+        },
+        {"$unwind": {"path": "$user_info", "preserveNullAndEmptyArrays": True}},
+        {
+            "$project": {
+                "_id": 0,
+                "ticket_id": 1,
+                "ticket_num": 1,
+                "user_id": 1,
+                "category": 1,
+                "status": 1,
+                "created_at": 1,
+                "updated_at": 1,
+                "closed_at": 1,
+                "username": {"$ifNull": ["$user_info.username", None]},
+                "first_name": {"$ifNull": ["$user_info.first_name", None]},
+                "last_name": {"$ifNull": ["$user_info.last_name", None]},
+            }
+        },
+    ]
+    return list(get_db().tickets.aggregate(pipeline))
 
 
 def count_tickets_by_status() -> dict:
     """Holat bo'yicha ticket soni"""
-    with get_connection() as conn:
-        rows = conn.execute(
-            "SELECT status, COUNT(*) as cnt FROM tickets GROUP BY status"
-        ).fetchall()
-        return {row["status"]: row["cnt"] for row in rows}
+    pipeline = [{"$group": {"_id": "$status", "cnt": {"$sum": 1}}}]
+    rows = get_db().tickets.aggregate(pipeline)
+    return {row["_id"]: row["cnt"] for row in rows if row.get("_id")}
 
 
 # ─── Rate limit ───────────────────────────────────────────────────────────────
 
-def get_rate_limit(user_id: int) -> Optional[sqlite3.Row]:
-    with get_connection() as conn:
-        return conn.execute(
-            "SELECT * FROM rate_limits WHERE user_id = ?", (user_id,)
-        ).fetchone()
+def get_rate_limit(user_id: int) -> Optional[dict]:
+    return get_db().rate_limits.find_one({"user_id": user_id}, {"_id": 0})
 
 
 def update_rate_limit(user_id: int, msg_count: int, window_start: str) -> None:
-    with get_connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO rate_limits (user_id, msg_count, window_start)
-            VALUES (?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE
-            SET msg_count = ?, window_start = ?
-            """,
-            (user_id, msg_count, window_start, msg_count, window_start),
-        )
-        conn.commit()
+    get_db().rate_limits.update_one(
+        {"user_id": user_id},
+        {"$set": {"user_id": user_id, "msg_count": msg_count, "window_start": window_start}},
+        upsert=True,
+    )
 
 
 # ─── Admin xabar xaritalash ───────────────────────────────────────────────────
 
 def save_admin_message(admin_msg_id: int, user_id: int, ticket_num: Optional[str] = None) -> None:
     """Adminga yuborilgan xabarni qaysi foydalanuvchi/ticketga tegishli ekanligini saqlaydi"""
-    with get_connection() as conn:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO admin_messages (admin_msg_id, user_id, ticket_num)
-            VALUES (?, ?, ?)
-            """,
-            (admin_msg_id, user_id, ticket_num),
-        )
-        conn.commit()
+    get_db().admin_messages.update_one(
+        {"admin_msg_id": admin_msg_id},
+        {
+            "$set": {
+                "admin_msg_id": admin_msg_id,
+                "user_id": user_id,
+                "ticket_num": ticket_num,
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        },
+        upsert=True,
+    )
 
 
-def get_admin_message_target(admin_msg_id: int) -> Optional[sqlite3.Row]:
+def get_admin_message_target(admin_msg_id: int) -> Optional[dict]:
     """Admin Reply qilgan xabar qaysi user/ticketga tegishli ekanligini topadi"""
-    with get_connection() as conn:
-        return conn.execute(
-            "SELECT * FROM admin_messages WHERE admin_msg_id = ?",
-            (admin_msg_id,),
-        ).fetchone()
-
+    return get_db().admin_messages.find_one({"admin_msg_id": admin_msg_id}, {"_id": 0})

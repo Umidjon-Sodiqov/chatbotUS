@@ -16,6 +16,14 @@ BOT_TOKEN: str = os.getenv("BOT_TOKEN", "")
 # Admin Telegram ID — barcha xabarlar shunga boradi
 ADMIN_ID: int = int(os.getenv("ADMIN_ID", "0"))
 
+# ─── MongoDB sozlamalari ──────────────────────────────────────────────────────
+
+# MongoDB Atlas ulanish manzili (Connection String)
+MONGODB_URI: str = os.getenv("MONGODB_URI", "")
+
+# MongoDB baza nomi
+MONGODB_DB_NAME: str = os.getenv("MONGODB_DB_NAME", "chatbot_us")
+
 # ─── Ish vaqti (UTC+5, Toshkent) ─────────────────────────────────────────────
 
 WORK_START_HOUR: int = int(os.getenv("WORK_START_HOUR", "9"))   # 09:00
@@ -48,3 +56,6 @@ if not BOT_TOKEN:
 
 if not ADMIN_ID:
     raise ValueError("❌ ADMIN_ID .env faylida topilmadi!")
+
+if not MONGODB_URI:
+    raise ValueError("❌ MONGODB_URI .env faylida topilmadi!")
