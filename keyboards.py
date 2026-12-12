@@ -174,14 +174,107 @@ def admin_settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
     """Admin dinamik sozlamalar paneli"""
     rl_on = settings.get("enable_rate_limit", False)
     rl_label = "🛡️ Spam himoya: 🟢 Yoqilgan" if rl_on else "🛡️ Spam himoya: 🔴 O'chirilgan"
+
+    away_on = settings.get("away_mode", False)
+    away_label = "🔕 Bandman rejimi: 🟢 Yoqilgan" if away_on else "🔕 Bandman rejimi: 🔴 O'chirilgan"
+
     start_h = settings.get("work_start_hour", 9)
     end_h = settings.get("work_end_hour", 23)
     hours_label = "24/7 (doim faol)" if (start_h == 0 and end_h == 24) else f"{start_h:02d}:00 – {end_h:02d}:00"
 
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(rl_label, callback_data="set_toggle_rl")],
+        [InlineKeyboardButton(away_label, callback_data="set_toggle_away")],
+        [InlineKeyboardButton("✏️ Bandman xabarini tahrirlash", callback_data="set_away_msg")],
         [InlineKeyboardButton(f"🕐 Ish vaqti: {hours_label}", callback_data="set_work_hours")],
         [InlineKeyboardButton("ℹ️ «Bot haqida» matnini tahrirlash", callback_data="set_about_menu")],
+    ])
+
+
+def admin_users_page_keyboard(users: list[dict], page: int, total_pages: int) -> InlineKeyboardMarkup:
+    """Foydalanuvchilar ro'yxati — sahifalangan va har bir user bosiladigan"""
+    rows = []
+    for u in users:
+        full_name = msg.format_full_name(u.get("first_name"), u.get("last_name"))
+        if len(full_name) > 22:
+            full_name = full_name[:22] + "…"
+        badge = "🚫" if u.get("is_banned") else "👤"
+        note_mark = " 📝" if u.get("note") else ""
+        uname = f" (@{u['username']})" if u.get("username") else ""
+        label = f"{badge} {full_name}{uname}{note_mark}"
+        if len(label) > 48:
+            label = label[:47] + "…"
+        rows.append([InlineKeyboardButton(label, callback_data=f"uview_{u['user_id']}_{page}")])
+
+    if total_pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Oldingi", callback_data=f"upage_{page - 1}"))
+        nav.append(InlineKeyboardButton(f"📄 {page + 1}/{total_pages}", callback_data="noop"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Keyingi ➡️", callback_data=f"upage_{page + 1}"))
+        rows.append(nav)
+
+    return InlineKeyboardMarkup(rows)
+
+
+def admin_user_profile_keyboard(user_id: int, is_banned: bool, back_page: int = 0) -> InlineKeyboardMarkup:
+    """Foydalanuvchi profil kartasi uchun tezkor amal tugmalari"""
+    ban_btn = (
+        InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data=f"uunban_{user_id}_{back_page}")
+        if is_banned else
+        InlineKeyboardButton("🚫 Bloklash", callback_data=f"uban_{user_id}_{back_page}")
+    )
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✉️ Xabar yozish", callback_data=f"umsg_{user_id}"),
+            InlineKeyboardButton("📜 Tarix",        callback_data=f"hist_{user_id}"),
+        ],
+        [
+            InlineKeyboardButton("📝 Eslatma", callback_data=f"unote_{user_id}"),
+            ban_btn,
+        ],
+        [
+            InlineKeyboardButton("⬅️ Ro'yxatga qaytish", callback_data=f"upage_{back_page}"),
+        ],
+    ])
+
+
+def admin_open_ticket_card_keyboard(ticket_num: str, user_id: int) -> InlineKeyboardMarkup:
+    """Ochiq murojaatlar ro'yxatidagi har bir karta uchun tezkor tugmalar"""
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ Yopish", callback_data=f"close_{ticket_num}"),
+            InlineKeyboardButton("✉️ Javob",  callback_data=f"umsg_{user_id}"),
+            InlineKeyboardButton("📜 Tarix",  callback_data=f"hist_{user_id}"),
+        ]
+    ])
+
+
+def admin_incoming_msg_keyboard(ticket_num: str, user_id: int, is_banned: bool = False) -> InlineKeyboardMarkup:
+    """Foydalanuvchidan kelgan har bir xabar tagidagi tezkor javob + amal tugmalari"""
+    ban_btn = (
+        InlineKeyboardButton("🔓 Ochish", callback_data=f"unban_{user_id}_{ticket_num}")
+        if is_banned else
+        InlineKeyboardButton("🚫 Ban",    callback_data=f"ban_{user_id}_{ticket_num}")
+    )
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("👍 Ko'rdim",  callback_data=f"qr_seen_{user_id}_{ticket_num}"),
+            InlineKeyboardButton("⏳ Bandman",  callback_data=f"qr_busy_{user_id}_{ticket_num}"),
+        ],
+        [
+            InlineKeyboardButton("✅ Yopish", callback_data=f"close_{ticket_num}"),
+            InlineKeyboardButton("📜 Tarix",  callback_data=f"hist_{user_id}"),
+            ban_btn,
+        ],
+    ])
+
+
+def admin_stats_keyboard() -> InlineKeyboardMarkup:
+    """Statistikani yangilash tugmasi"""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Yangilash", callback_data="stats_refresh")]
     ])
 
 

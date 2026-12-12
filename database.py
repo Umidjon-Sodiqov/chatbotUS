@@ -12,7 +12,8 @@ Kolleksiyalar:
 """
 
 import logging
-from datetime import datetime
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import certifi
@@ -23,8 +24,20 @@ import config
 
 logger = logging.getLogger(__name__)
 
+TASHKENT_TZ = timezone(timedelta(hours=5))
+
 _client: Optional[MongoClient] = None
 _db: Optional[Database] = None
+
+
+def _now_str() -> str:
+    """Toshkent vaqti (UTC+5) bo'yicha joriy sana-vaqt"""
+    return datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _today_prefix() -> str:
+    """Toshkent vaqti bo'yicha bugungi sana: YYYY-MM-DD"""
+    return datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d")
 
 
 # ─── Ulanish ──────────────────────────────────────────────────────────────────
@@ -106,8 +119,9 @@ def upsert_user(
         "phone": phone,
         "state": "idle",
         "lang": lang or "uz",
+        "note": None,
         "is_banned": 0,
-        "joined_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "joined_at": _now_str(),
     })
     return True
 
@@ -185,7 +199,7 @@ def create_ticket(user_id: int, category: str) -> dict:
     """Yangi ticket yaratadi va qaytaradi"""
     ticket_id = _next_ticket_id()
     ticket_num = f"TKT-{ticket_id:03d}"
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = _now_str()
 
     doc = {
         "ticket_id": ticket_id,
@@ -230,7 +244,7 @@ def get_user_tickets(user_id: int, limit: int = 5) -> list[dict]:
 
 def update_ticket_status(ticket_num: str, status: str) -> None:
     """Ticket holatini yangilaydi: pending | answered | closed"""
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = _now_str()
     update_fields = {"status": status, "updated_at": now}
     if status == "closed":
         update_fields["closed_at"] = now
@@ -307,7 +321,7 @@ def save_admin_message(admin_msg_id: int, user_id: int, ticket_num: Optional[str
                 "admin_msg_id": admin_msg_id,
                 "user_id": user_id,
                 "ticket_num": ticket_num,
-                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "created_at": _now_str(),
             }
         },
         upsert=True,
@@ -338,6 +352,8 @@ def _default_settings() -> dict:
         "enable_rate_limit": bool(config.ENABLE_RATE_LIMIT),
         "work_start_hour": int(config.WORK_START_HOUR),
         "work_end_hour": int(config.WORK_END_HOUR),
+        "away_mode": False,
+        "away_message": None,
         "about_uz": None,
         "about_ru": None,
         "about_en": None,
@@ -389,7 +405,7 @@ def save_chat_message(
         "sender": sender,      # "user" | "admin"
         "msg_type": msg_type,  # "text" | "photo" | "video" | "voice" | ...
         "content": content,
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "created_at": _now_str(),
     })
 
 
@@ -408,3 +424,110 @@ def count_chat_messages(user_id: Optional[int] = None) -> int:
     """Jami yoki bitta foydalanuvchining xabarlar soni"""
     query = {"user_id": user_id} if user_id is not None else {}
     return get_db().messages.count_documents(query)
+
+
+# ─── Foydalanuvchi eslatmalari, sahifalash va qidiruv ────────────────────────
+
+def set_user_note(user_id: int, note: Optional[str]) -> None:
+    """Admin uchun foydalanuvchi haqida shaxsiy eslatma saqlaydi"""
+    clean_note = note.strip() if note and note.strip() else None
+    get_db().users.update_one(
+        {"user_id": user_id},
+        {"$set": {"note": clean_note}},
+    )
+
+
+def get_users_paginated(page: int = 0, per_page: int = 6) -> tuple[list[dict], int]:
+    """Foydalanuvchilarni sahifalab qaytaradi: (page_users, total_count)"""
+    db = get_db()
+    total = db.users.count_documents({})
+    skip = max(0, page) * per_page
+    docs = list(
+        db.users.find({}, {"_id": 0})
+        .sort("joined_at", DESCENDING)
+        .skip(skip)
+        .limit(per_page)
+    )
+    return docs, total
+
+
+def search_users(query: str, limit: int = 10) -> list[dict]:
+    """Foydalanuvchini ID, ism, familiya, username yoki eslatma bo'yicha qidiradi"""
+    q = query.strip().lstrip("@")
+    if not q:
+        return []
+
+    conditions = [
+        {"username":   {"$regex": re.escape(q), "$options": "i"}},
+        {"first_name": {"$regex": re.escape(q), "$options": "i"}},
+        {"last_name":  {"$regex": re.escape(q), "$options": "i"}},
+        {"note":       {"$regex": re.escape(q), "$options": "i"}},
+    ]
+    if q.isdigit():
+        conditions.append({"user_id": int(q)})
+
+    return list(
+        get_db().users.find({"$or": conditions}, {"_id": 0})
+        .sort("joined_at", DESCENDING)
+        .limit(limit)
+    )
+
+
+# ─── Kengaytirilgan statistika ───────────────────────────────────────────────
+
+def get_detailed_stats() -> dict:
+    """Kengaytirilgan statistika: bugungi ko'rsatkichlar, tillar, top faol userlar"""
+    db = get_db()
+    today = _today_prefix()
+    today_regex = f"^{re.escape(today)}"
+
+    total_users  = db.users.count_documents({})
+    banned_users = db.users.count_documents({"is_banned": 1})
+    today_users  = db.users.count_documents({"joined_at": {"$regex": today_regex}})
+
+    lang_rows = db.users.aggregate([
+        {"$group": {"_id": {"$ifNull": ["$lang", "uz"]}, "cnt": {"$sum": 1}}}
+    ])
+    lang_counts = {row["_id"]: row["cnt"] for row in lang_rows}
+
+    ticket_stats   = count_tickets_by_status()
+    total_messages = db.messages.count_documents({})
+    today_messages = db.messages.count_documents({"created_at": {"$regex": today_regex}})
+
+    top_pipeline = [
+        {"$match": {"sender": "user"}},
+        {"$group": {"_id": "$user_id", "msg_count": {"$sum": 1}}},
+        {"$sort": {"msg_count": DESCENDING}},
+        {"$limit": 5},
+        {
+            "$lookup": {
+                "from": "users",
+                "localField": "_id",
+                "foreignField": "user_id",
+                "as": "u",
+            }
+        },
+        {"$unwind": {"path": "$u", "preserveNullAndEmptyArrays": True}},
+        {
+            "$project": {
+                "_id": 0,
+                "user_id": "$_id",
+                "msg_count": 1,
+                "first_name": {"$ifNull": ["$u.first_name", None]},
+                "last_name": {"$ifNull": ["$u.last_name", None]},
+                "username": {"$ifNull": ["$u.username", None]},
+            }
+        },
+    ]
+    top_users = list(db.messages.aggregate(top_pipeline))
+
+    return {
+        "total_users": total_users,
+        "banned_users": banned_users,
+        "today_users": today_users,
+        "lang_counts": lang_counts,
+        "ticket_stats": ticket_stats,
+        "total_messages": total_messages,
+        "today_messages": today_messages,
+        "top_users": top_users,
+    }

@@ -291,6 +291,24 @@ TEXTS = {
         "ru": "✅ Отменено.",
         "en": "✅ Cancelled.",
     },
+
+    "QUICK_REPLY_SEEN": {
+        "uz": "👍 Xabaringizni ko'rdim, tez orada javob beraman!",
+        "ru": "👍 Ваше сообщение получено, скоро отвечу!",
+        "en": "👍 Got your message, I'll reply soon!",
+    },
+
+    "QUICK_REPLY_BUSY": {
+        "uz": "⏳ Hozir biroz bandman, bo'shashim bilan albatta javob beraman!",
+        "ru": "⏳ Сейчас немного занят, обязательно отвечу как освобожусь!",
+        "en": "⏳ I'm a bit busy right now, I'll get back to you as soon as I'm free!",
+    },
+
+    "AWAY_MODE_DEFAULT": {
+        "uz": "🔕 <b>Hozir bandman.</b>\n\nXabaringiz yetib keldi — bo'shashim bilan albatta javob beraman! 🙂",
+        "ru": "🔕 <b>Сейчас я занят.</b>\n\nВаше сообщение доставлено — отвечу, как только освобожусь! 🙂",
+        "en": "🔕 <b>I'm currently away.</b>\n\nYour message was received — I'll reply as soon as I'm available! 🙂",
+    },
 }
 
 
@@ -357,33 +375,36 @@ USER_LIST_ITEM = (
 STATS_MESSAGE = """
 📊 <b>Statistika</b>
 
-👥 Jami foydalanuvchilar: <b>{total_users}</b>
+👥 Foydalanuvchilar: <b>{total_users}</b>  (bugun: <b>+{today_users}</b>)
 🚫 Bloklangan: <b>{banned}</b>
+🌐 Tillar: 🇺🇿 <b>{uz}</b>  |  🇷🇺 <b>{ru}</b>  |  🇬🇧 <b>{en}</b>
 
-🎫 Jami murojaatlar: <b>{total_tickets}</b>
-  🟡 Kutilmoqda: <b>{pending}</b>
-  🟢 Javob berilgan: <b>{answered}</b>
-  ⚫ Yopilgan: <b>{closed}</b>
+🎫 Murojaatlar: <b>{total_tickets}</b>
+  🟡 Kutilmoqda: <b>{pending}</b>  |  🟢 Javob: <b>{answered}</b>  |  ⚫ Yopilgan: <b>{closed}</b>
 
-💬 Saqlangan xabarlar: <b>{total_messages}</b>
+💬 Xabarlar: <b>{total_messages}</b>  (bugun: <b>+{today_messages}</b>)
+{top_block}
 """.strip()
 
 ADMIN_HELP = """
 🛠 <b>Admin buyruqlari:</b>
 
-/open — Ochiq murojaatlar
-/users — Foydalanuvchilar ro'yxati
-/banned — Bloklangan foydalanuvchilar
-/stats — Statistika
+/open — Ochiq murojaatlar (tugmali)
+/users — Foydalanuvchilar (sahifali profil)
+/find &lt;so'rov&gt; — Foydalanuvchini qidirish
+/msg &lt;user_id&gt; [matn] — Birinchi bo'lib yozish
+/note &lt;user_id&gt; &lt;matn&gt; — Shaxsiy eslatma
+/history &lt;user_id&gt; — Suhbat tarixi
 /broadcast — Hammaga e'lon yuborish
-/settings — Bot sozlamalari (spam, ish vaqti, matn)
-/history &lt;user_id&gt; — Suhbat tarixini ko'rish
+/settings — Bot sozlamalari
+/away [sabab] — Bandman rejimini yoqish/o'chirish
+/banned — Bloklangan foydalanuvchilar
+/stats — Kengaytirilgan statistika
 /close &lt;TKT-001&gt; — Murojaatni yopish
-/ban &lt;user_id&gt; — Bloklash
-/unban &lt;user_id&gt; — Blokdan chiqarish
+/ban &lt;user_id&gt;  |  /unban &lt;user_id&gt;
 /help — Ushbu yordam
 
-💡 <b>Javob berish:</b> Xabarga <b>Reply</b> qiling.
+💡 <b>Javob berish:</b> Xabarga <b>Reply</b> qiling yoki tezkor tugmalardan foydalaning.
 """.strip()
 
 BROADCAST_PROMPT = """
@@ -413,6 +434,7 @@ SETTINGS_HEADER = """
 ⚙️ <b>Bot sozlamalari</b>
 
 🛡️ Spam himoya (Rate limit): <b>{rl_status}</b>
+🔕 Bandman (Away) rejimi: <b>{away_status}</b>
 🕐 Ish vaqti (Toshkent, UTC+5): <b>{work_hours}</b>
 ℹ️ «Bot haqida» matni: <b>{about_status}</b>
 

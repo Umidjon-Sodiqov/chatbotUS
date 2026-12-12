@@ -16,12 +16,14 @@ Ishga tushirish:
 import asyncio
 import html
 import logging
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from telegram import Update, Message
 from telegram.constants import ParseMode
+from telegram.error import Conflict
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -50,6 +52,11 @@ from keyboards import (
     admin_about_menu_keyboard,
     broadcast_confirm_keyboard,
     admin_cancel_inline,
+    admin_users_page_keyboard,
+    admin_user_profile_keyboard,
+    admin_open_ticket_card_keyboard,
+    admin_incoming_msg_keyboard,
+    admin_stats_keyboard,
 )
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
@@ -164,6 +171,14 @@ def _format_settings_text(settings: dict) -> str:
         if settings.get("enable_rate_limit")
         else "🔴 O'chirilgan"
     )
+    away_msg = settings.get("away_message")
+    if settings.get("away_mode"):
+        away_status = f"🟢 Yoqilgan ({html.escape(away_msg[:40])}…)" if away_msg and len(away_msg) > 40 else (
+            f"🟢 Yoqilgan ({html.escape(away_msg)})" if away_msg else "🟢 Yoqilgan (standart xabar)"
+        )
+    else:
+        away_status = "🔴 O'chirilgan"
+
     start_h = settings.get("work_start_hour", config.WORK_START_HOUR)
     end_h   = settings.get("work_end_hour",   config.WORK_END_HOUR)
     work_hours = "24/7 (doim faol)" if (start_h == 0 and end_h == 24) else f"{start_h:02d}:00 – {end_h:02d}:00"
@@ -176,9 +191,102 @@ def _format_settings_text(settings: dict) -> str:
 
     return msg.SETTINGS_HEADER.format(
         rl_status=rl_status,
+        away_status=away_status,
         work_hours=work_hours,
         about_status=about_status,
     )
+
+
+def _format_stats_text() -> str:
+    """Kengaytirilgan statistika matnini yig'adi"""
+    st = db.get_detailed_stats()
+    lang_counts = st["lang_counts"]
+    t_stats = st["ticket_stats"]
+
+    top_lines = []
+    for idx, u in enumerate(st["top_users"], 1):
+        name = html.escape(msg.format_full_name(u.get("first_name"), u.get("last_name")))
+        uname = f" ({msg.format_username(u.get('username'))})" if u.get("username") else ""
+        top_lines.append(f"  {idx}. {name}{uname} — <b>{u['msg_count']}</b> ta")
+
+    top_block = (
+        "\n🏆 <b>Eng faol foydalanuvchilar:</b>\n" + "\n".join(top_lines)
+        if top_lines else ""
+    )
+
+    return msg.STATS_MESSAGE.format(
+        total_users    = st["total_users"],
+        today_users    = st["today_users"],
+        banned         = st["banned_users"],
+        uz             = lang_counts.get("uz", 0),
+        ru             = lang_counts.get("ru", 0),
+        en             = lang_counts.get("en", 0),
+        total_tickets  = sum(t_stats.values()),
+        pending        = t_stats.get("pending",  0),
+        answered       = t_stats.get("answered", 0),
+        closed         = t_stats.get("closed",   0),
+        total_messages = st["total_messages"],
+        today_messages = st["today_messages"],
+        top_block      = top_block,
+    )
+
+
+def _format_user_profile_text(user_db: dict) -> str:
+    """Foydalanuvchi profil kartasi matni (admin uchun)"""
+    full_name = html.escape(msg.format_full_name(user_db.get("first_name"), user_db.get("last_name")))
+    username  = msg.format_username(user_db.get("username"))
+    phone     = msg.format_phone(user_db.get("phone"))
+    lang_disp = msg.get_lang_display(user_db.get("lang") or "uz")
+    joined_at = user_db.get("joined_at") or "—"
+    status    = "🚫 Bloklangan" if user_db.get("is_banned") else "✅ Faol"
+    msg_cnt   = db.count_chat_messages(user_db["user_id"])
+    note      = html.escape(user_db["note"]) if user_db.get("note") else "<i>Yo'q</i>"
+
+    return (
+        f"👤 <b>Foydalanuvchi profili</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 Ism: <b>{full_name}</b>\n"
+        f"🔖 Username: {username}\n"
+        f"🆔 ID: <code>{user_db['user_id']}</code>\n"
+        f"📞 Telefon: {phone}\n"
+        f"🌐 Til: {lang_disp}\n"
+        f"📊 Holat: {status}\n"
+        f"💬 Xabarlar: <b>{msg_cnt} ta</b>\n"
+        f"📅 Qo'shilgan: <i>{joined_at}</i>\n"
+        f"📝 Eslatma: {note}"
+    )
+
+
+USERS_PER_PAGE = 6
+
+
+def _render_users_page(page: int = 0) -> tuple[str, Optional[object]]:
+    """Foydalanuvchilar sahifasi matni va inline klaviaturasini qaytaradi"""
+    users, total = db.get_users_paginated(page=page, per_page=USERS_PER_PAGE)
+    if total == 0:
+        return "📭 Hali foydalanuvchi yo'q.", None
+
+    total_pages = max(1, math.ceil(total / USERS_PER_PAGE))
+    safe_page = max(0, min(page, total_pages - 1))
+    if safe_page != page:
+        users, total = db.get_users_paginated(page=safe_page, per_page=USERS_PER_PAGE)
+
+    text = (
+        f"👥 <b>Foydalanuvchilar</b> (jami: <b>{total}</b>)\n"
+        f"📄 Sahifa: <b>{safe_page + 1}/{total_pages}</b>\n\n"
+        f"💡 Profilni ochish uchun foydalanuvchini bosing yoki <code>/find ism</code> bilan qidiring:"
+    )
+    markup = admin_users_page_keyboard(users, safe_page, total_pages)
+    return text, markup
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Global xatolik tutuvchi — deploy paytidagi Conflict ni toza qisqa logga aylantiradi"""
+    err = context.error
+    if isinstance(err, Conflict):
+        logger.warning("Vaqtinchalik polling Conflict (ehtimol deploy almashinuvi) — davom etmoqda.")
+        return
+    logger.error("Kutilmagan xatolik: %s", err, exc_info=err)
 
 
 async def _send_chat_history(
@@ -534,9 +642,17 @@ async def user_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    # ── 3. Ish vaqti? (MongoDB dinamik sozlamasi) ──
-    if not is_working_hours():
-        settings = db.get_settings()
+    # ── 3. Bandman (Away) rejimi yoki Ish vaqti? ──
+    settings = db.get_settings()
+    if settings.get("away_mode"):
+        custom_away = settings.get("away_message")
+        away_text = (
+            f"🔕 <b>{html.escape(custom_away)}</b>"
+            if custom_away
+            else msg.get_text("AWAY_MODE_DEFAULT", lang=user_lang)
+        )
+        await message.reply_text(away_text, parse_mode=ParseMode.HTML)
+    elif not is_working_hours():
         await message.reply_text(
             msg.get_text(
                 "WORKING_HOURS_OFF",
@@ -562,33 +678,42 @@ async def user_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         ticket_num=ticket["ticket_num"],
     )
 
-    # ── 5. Adminga: foydalanuvchi ma'lumoti va xabarini bitta qilib yuborish ──
+    # ── 5. Adminga: foydalanuvchi ma'lumoti, eslatmasi va xabarini bitta qilib yuborish ──
     lang_code = user_lang.upper()
+    user_db   = db.get_user(info["user_id"])
+    note_line = (
+        f"\n📝 <i>{html.escape(user_db['note'])}</i>"
+        if (user_db and user_db.get("note")) else ""
+    )
+    incoming_kb = admin_incoming_msg_keyboard(ticket["ticket_num"], info["user_id"], is_banned=False)
 
     if message.text:
         # Matnli xabar: ma'lumotlar va matn bitta xabarda keladi
-        combined_text = msg.TEXTS["USER_TEXT_MESSAGE"]["uz"].format(
-            ticket_num = ticket["ticket_num"],
-            full_name  = info["full_name"],
-            username   = msg.format_username(info["username"]),
-            user_id    = info["user_id"],
-            lang_code  = lang_code,
-            user_text  = html.escape(message.text),
+        header = (
+            f"💬 <b>Yangi xabar</b> | 🎫 <code>#{ticket['ticket_num']}</code>\n"
+            f"👤 {html.escape(info['full_name'])}  {msg.format_username(info['username'])}  "
+            f"🆔 <code>{info['user_id']}</code>  🌐 <code>{lang_code}</code>"
+            f"{note_line}"
         )
+        combined_text = f"{header}\n━━━━━━━━━━━━━━━━━━━━━\n{html.escape(message.text)}"
         sent_msg = await context.bot.send_message(
-            chat_id    = config.ADMIN_ID,
-            text       = combined_text,
-            parse_mode = ParseMode.HTML,
+            chat_id      = config.ADMIN_ID,
+            text         = combined_text,
+            parse_mode   = ParseMode.HTML,
+            reply_markup = incoming_kb,
         )
         db.save_admin_message(sent_msg.message_id, info["user_id"], ticket["ticket_num"])
     else:
         # Media xabarlar (rasm, video, fayl, ovoz...)
-        header_text = msg.USER_MESSAGE_HEADER.format(
-            ticket_num = ticket["ticket_num"],
-            full_name  = info["full_name"],
-            username   = msg.format_username(info["username"]),
-            user_id    = info["user_id"],
-            lang_code  = lang_code,
+        header_text = (
+            msg.USER_MESSAGE_HEADER.format(
+                ticket_num = ticket["ticket_num"],
+                full_name  = html.escape(info["full_name"]),
+                username   = msg.format_username(info["username"]),
+                user_id    = info["user_id"],
+                lang_code  = lang_code,
+            )
+            + note_line
         )
         original_caption = html.escape(message.caption) if message.caption else ""
         combined_caption = (
@@ -604,15 +729,17 @@ async def user_message_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                 message_id   = message.message_id,
                 caption      = combined_caption,
                 parse_mode   = ParseMode.HTML,
+                reply_markup = incoming_kb,
             )
             if hasattr(copied, "message_id"):
                 db.save_admin_message(copied.message_id, info["user_id"], ticket["ticket_num"])
         except Exception:
             # Caption qabul qilmaydigan tur bo'lsa (sticker, video note) — header + media
             header_msg = await context.bot.send_message(
-                chat_id    = config.ADMIN_ID,
-                text       = header_text,
-                parse_mode = ParseMode.HTML,
+                chat_id      = config.ADMIN_ID,
+                text         = header_text,
+                parse_mode   = ParseMode.HTML,
+                reply_markup = incoming_kb,
             )
             db.save_admin_message(header_msg.message_id, info["user_id"], ticket["ticket_num"])
 
@@ -857,10 +984,168 @@ async def inline_button_handler(
     elif data == "admin_cancel_input":
         context.user_data.pop("admin_mode", None)
         context.user_data.pop("pending_broadcast", None)
+        context.user_data.pop("target_user_id", None)
         try:
             await query.edit_message_text("❌ Bekor qilindi.")
         except Exception:
             await query.message.reply_text("❌ Bekor qilindi.")
+
+    # ── Bo'sh bosish (sahifa ko'rsatkichi) ──
+    elif data == "noop":
+        return
+
+    # ── Tezkor javoblar (Quick Replies) ──
+    elif data.startswith("qr_"):
+        # Format: qr_seen_{user_id}_{ticket_num} yoki qr_busy_{user_id}_{ticket_num}
+        parts = data.split("_", 3)
+        if len(parts) < 4:
+            return
+        qr_kind    = parts[1]
+        target_id  = int(parts[2])
+        ticket_num = parts[3]
+
+        target_lang = db.get_user_lang(target_id)
+        text_key = "QUICK_REPLY_SEEN" if qr_kind == "seen" else "QUICK_REPLY_BUSY"
+        qr_text = msg.get_text(text_key, lang=target_lang)
+
+        try:
+            await context.bot.send_message(
+                chat_id=target_id,
+                text=msg.get_text(
+                    "REPLY_FROM_ADMIN",
+                    lang=target_lang,
+                    reply_text=html.escape(qr_text),
+                    ticket_num=ticket_num,
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+            if ticket_num and ticket_num != "—":
+                db.update_ticket_status(ticket_num, "answered")
+            db.save_chat_message(
+                user_id=target_id,
+                sender="admin",
+                msg_type="text",
+                content=qr_text,
+                ticket_num=ticket_num if ticket_num != "—" else None,
+            )
+            label = "👍 Ko'rdim" if qr_kind == "seen" else "⏳ Bandman"
+            await query.message.reply_text(
+                f"✅ Tezkor javob (<b>{label}</b>) yetkazildi → <code>{target_id}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as exc:
+            await query.message.reply_text(f"❌ Yuborishda xatolik: {exc}")
+
+    # ── Interaktiv foydalanuvchilar ro'yxati va profil kartasi ──
+    elif data.startswith("upage_"):
+        page = int(data[6:])
+        text, markup = _render_users_page(page)
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except Exception:
+            await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+    elif data.startswith("uview_"):
+        parts = data.split("_")
+        target_id = int(parts[1])
+        back_page = int(parts[2]) if len(parts) > 2 else 0
+        user_db = db.get_user(target_id)
+        if not user_db:
+            await query.message.reply_text(msg.USER_NOT_FOUND.format(user_id=target_id), parse_mode=ParseMode.HTML)
+            return
+        text = _format_user_profile_text(user_db)
+        markup = admin_user_profile_keyboard(target_id, bool(user_db.get("is_banned")), back_page)
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except Exception:
+            await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+    elif data.startswith("uban_") or data.startswith("uunban_"):
+        is_ban_action = data.startswith("uban_")
+        parts = data.split("_")
+        target_id = int(parts[1])
+        back_page = int(parts[2]) if len(parts) > 2 else 0
+        db.set_ban(target_id, is_ban_action)
+        user_db = db.get_user(target_id)
+        if user_db:
+            text = _format_user_profile_text(user_db)
+            markup = admin_user_profile_keyboard(target_id, bool(user_db.get("is_banned")), back_page)
+            try:
+                await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            except Exception:
+                pass
+
+    elif data.startswith("umsg_"):
+        target_id = int(data[5:])
+        user_db = db.get_user(target_id)
+        if not user_db:
+            await query.message.reply_text(msg.USER_NOT_FOUND.format(user_id=target_id), parse_mode=ParseMode.HTML)
+            return
+        full_name = html.escape(msg.format_full_name(user_db.get("first_name"), user_db.get("last_name")))
+        context.user_data["admin_mode"] = "awaiting_direct_msg"
+        context.user_data["target_user_id"] = target_id
+        await query.message.reply_text(
+            f"✉️ <b>Xabar yuborish → {full_name}</b> (<code>{target_id}</code>)\n\n"
+            f"Yubormoqchi bo'lgan xabaringizni (matn, rasm, video, ovoz, fayl) jo'nating:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_cancel_inline(),
+        )
+
+    elif data.startswith("unote_"):
+        target_id = int(data[6:])
+        user_db = db.get_user(target_id)
+        if not user_db:
+            await query.message.reply_text(msg.USER_NOT_FOUND.format(user_id=target_id), parse_mode=ParseMode.HTML)
+            return
+        full_name = html.escape(msg.format_full_name(user_db.get("first_name"), user_db.get("last_name")))
+        current_note = html.escape(user_db["note"]) if user_db.get("note") else "Yo'q"
+        context.user_data["admin_mode"] = "awaiting_user_note"
+        context.user_data["target_user_id"] = target_id
+        await query.message.reply_text(
+            f"📝 <b>Shaxsiy eslatma — {full_name}</b> (<code>{target_id}</code>)\n\n"
+            f"Hozirgi eslatma: <i>{current_note}</i>\n\n"
+            f"Yangi eslatmani yozib yuboring (o'chirish uchun <code>-</code> yuboring):",
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_cancel_inline(),
+        )
+
+    # ── Statistikani yangilash ──
+    elif data == "stats_refresh":
+        try:
+            await query.edit_message_text(
+                _format_stats_text(),
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_stats_keyboard(),
+            )
+        except Exception:
+            pass
+
+    # ── Bandman (Away) rejimi sozlamalari ──
+    elif data == "set_toggle_away":
+        settings = db.get_settings()
+        new_val = not settings.get("away_mode", False)
+        settings = db.update_setting("away_mode", new_val)
+        try:
+            await query.edit_message_text(
+                _format_settings_text(settings),
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_settings_keyboard(settings),
+            )
+        except Exception:
+            pass
+
+    elif data == "set_away_msg":
+        settings = db.get_settings()
+        current = html.escape(settings["away_message"]) if settings.get("away_message") else "Standart (uz/ru/en)"
+        context.user_data["admin_mode"] = "awaiting_away_msg"
+        await query.message.reply_text(
+            f"✏️ <b>Bandman (Away) xabarini tahrirlash</b>\n\n"
+            f"Hozirgi matn: <i>{current}</i>\n\n"
+            f"Yangi xabarni yozib yuboring (masalan: <i>Hozir darsdaman, soat 18:00 da javob beraman</i>).\n"
+            f"Standart ko'p tilli matnga qaytarish uchun <code>-</code> yuboring:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_cancel_inline(),
+        )
 
     # ── Broadcast tasdiqlash / bekor qilish ──
     elif data == "bc_cancel":
@@ -1008,7 +1293,7 @@ async def inline_button_handler(
 async def open_tickets_command(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """/open — barcha ochiq murojaatlar"""
+    """/open — barcha ochiq murojaatlar (har biri tezkor tugmalar bilan)"""
     if not is_admin(update.effective_user.id):
         return
 
@@ -1020,28 +1305,33 @@ async def open_tickets_command(
         )
         return
 
-    text = msg.OPEN_TICKETS_HEADER.format(count=len(tickets))
-    for t in tickets:
-        status_emoji     = msg.STATUS_EMOJI.get(t["status"], "❓")
-        cat_emoji, cat   = msg.get_category_display(t["category"], lang="uz")
-        full_name        = msg.format_full_name(t["first_name"], t["last_name"])
+    await update.message.reply_text(
+        msg.OPEN_TICKETS_HEADER.format(count=len(tickets)).strip(),
+        parse_mode=ParseMode.HTML,
+    )
 
-        text += msg.OPEN_TICKET_ITEM.format(
-            status    = status_emoji,
-            num       = t["ticket_num"],
-            cat_emoji = cat_emoji,
-            cat       = cat,
-            name      = full_name,
-            user_id   = t["user_id"],
-            date      = t["created_at"][:16],
+    for t in tickets[:20]:
+        status_emoji   = msg.STATUS_EMOJI.get(t["status"], "❓")
+        cat_emoji, cat = msg.get_category_display(t["category"], lang="uz")
+        full_name      = html.escape(msg.format_full_name(t.get("first_name"), t.get("last_name")))
+        uname          = msg.format_username(t.get("username"))
+
+        card = (
+            f"{status_emoji} <code>#{t['ticket_num']}</code> | {cat_emoji} {cat}\n"
+            f"👤 <b>{full_name}</b> ({uname})\n"
+            f"🆔 <code>{t['user_id']}</code>  |  🕐 <i>{t['created_at'][:16]}</i>"
+        )
+        await update.message.reply_text(
+            card,
+            parse_mode   = ParseMode.HTML,
+            reply_markup = admin_open_ticket_card_keyboard(t["ticket_num"], t["user_id"]),
         )
 
-        if len(text) > 3500:
-            await update.message.reply_text(text, parse_mode=ParseMode.HTML)
-            text = ""
-
-    if text.strip():
-        await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+    if len(tickets) > 20:
+        await update.message.reply_text(
+            f"ℹ️ Yana <b>{len(tickets) - 20} ta</b> ochiq murojaat bor.",
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def close_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1083,31 +1373,184 @@ async def close_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/users — barcha foydalanuvchilar"""
+    """/users — barcha foydalanuvchilar (sahifalangan va profilga kiradigan)"""
     if not is_admin(update.effective_user.id):
         return
 
-    users = db.get_all_users()
-    if not users:
-        await update.message.reply_text("Hali foydalanuvchi yo'q.")
+    text, markup = _render_users_page(page=0)
+    await update.message.reply_text(
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=markup,
+    )
+
+
+async def find_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/find <so'rov> — foydalanuvchini ism, username, ID yoki eslatma bo'yicha qidirish"""
+    if not is_admin(update.effective_user.id):
         return
 
-    text = msg.USERS_LIST_HEADER.format(count=len(users))
-    for i, u in enumerate(users, 1):
-        full_name = msg.format_full_name(u["first_name"], u["last_name"])
-        text += msg.USER_LIST_ITEM.format(
-            num       = i,
-            user_id   = u["user_id"],
-            full_name = full_name,
-            username  = msg.format_username(u["username"]),
-            status    = "🚫" if u["is_banned"] else "✅",
+    if not context.args:
+        await update.message.reply_text(
+            "🔍 Foydalanish: <code>/find ism</code>, <code>/find @username</code> yoki <code>/find 123456</code>",
+            parse_mode=ParseMode.HTML,
         )
-        if len(text) > 3500:
-            await update.message.reply_text(text, parse_mode=ParseMode.HTML)
-            text = ""
+        return
 
-    if text.strip():
-        await update.message.reply_text(text, parse_mode=ParseMode.HTML)
+    query_str = " ".join(context.args).strip()
+    results = db.search_users(query_str, limit=10)
+    if not results:
+        await update.message.reply_text(
+            f"🔍 <code>{html.escape(query_str)}</code> bo'yicha foydalanuvchi topilmadi.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    markup = admin_users_page_keyboard(results, page=0, total_pages=1)
+    await update.message.reply_text(
+        f"🔍 <b>Qidiruv natijasi</b> (<code>{html.escape(query_str)}</code> — {len(results)} ta):\n\n"
+        f"Profilni ochish uchun foydalanuvchini bosing:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=markup,
+    )
+
+
+async def msg_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/msg <user_id> [matn] — foydalanuvchiga birinchi bo'lib xabar yuborish"""
+    if not is_admin(update.effective_user.id):
+        return
+
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text(
+            "✉️ Foydalanish:\n"
+            "• <code>/msg 123456789 Salom!</code>\n"
+            "• <code>/msg 123456789</code> (keyin matn/rasm/video yuborish)",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    target_id = int(context.args[0])
+    user_db = db.get_user(target_id)
+    if not user_db:
+        await update.message.reply_text(
+            msg.USER_NOT_FOUND.format(user_id=target_id),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    full_name = html.escape(msg.format_full_name(user_db.get("first_name"), user_db.get("last_name")))
+
+    # Matn darhol berilgan bo'lsa — yuboramiz
+    if len(context.args) > 1:
+        raw_text = update.message.text.split(None, 2)[2].strip()
+        target_lang = db.get_user_lang(target_id)
+        active = db.get_user_active_ticket(target_id)
+        ticket_num = active["ticket_num"] if active else "—"
+
+        try:
+            await context.bot.send_message(
+                chat_id=target_id,
+                text=msg.get_text(
+                    "REPLY_FROM_ADMIN",
+                    lang=target_lang,
+                    reply_text=html.escape(raw_text),
+                    ticket_num=ticket_num,
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+            if active:
+                db.update_ticket_status(active["ticket_num"], "answered")
+            db.save_chat_message(
+                user_id=target_id,
+                sender="admin",
+                msg_type="text",
+                content=raw_text,
+                ticket_num=active["ticket_num"] if active else None,
+            )
+            await update.message.reply_text(
+                f"✅ Xabar yetkazildi → <b>{full_name}</b> (<code>{target_id}</code>)",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as exc:
+            await update.message.reply_text(f"❌ Yuborishda xatolik: {exc}")
+        return
+
+    # Faqat ID berilgan bo'lsa — keyingi xabarni kutamiz (matn/media)
+    context.user_data["admin_mode"] = "awaiting_direct_msg"
+    context.user_data["target_user_id"] = target_id
+    await update.message.reply_text(
+        f"✉️ <b>Xabar yuborish → {full_name}</b> (<code>{target_id}</code>)\n\n"
+        f"Matn, rasm, video, ovoz yoki fayl yuboring:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=admin_cancel_inline(),
+    )
+
+
+async def note_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/note <user_id> <eslatma | -> — foydalanuvchi haqida shaxsiy eslatma"""
+    if not is_admin(update.effective_user.id):
+        return
+
+    if len(context.args) < 2 or not context.args[0].isdigit():
+        await update.message.reply_text(
+            "📝 Foydalanish:\n"
+            "• <code>/note 123456789 Kursdoshim</code>\n"
+            "• <code>/note 123456789 -</code> (eslatmani o'chirish)",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    target_id = int(context.args[0])
+    if not db.get_user(target_id):
+        await update.message.reply_text(
+            msg.USER_NOT_FOUND.format(user_id=target_id),
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    note_text = update.message.text.split(None, 2)[2].strip()
+    if note_text == "-":
+        db.set_user_note(target_id, None)
+        await update.message.reply_text(f"🗑 Eslatma o'chirildi (<code>{target_id}</code>).", parse_mode=ParseMode.HTML)
+    else:
+        db.set_user_note(target_id, note_text)
+        await update.message.reply_text(
+            f"✅ Eslatma saqlandi (<code>{target_id}</code>):\n📝 <i>{html.escape(note_text)}</i>",
+            parse_mode=ParseMode.HTML,
+        )
+
+
+async def away_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/away [sabab] — Bandman (Away) rejimini tez yoqish/o'chirish"""
+    if not is_admin(update.effective_user.id):
+        return
+
+    if context.args:
+        reason = update.message.text.split(None, 1)[1].strip()
+        if reason == "-":
+            settings = db.update_settings_bulk({"away_mode": False, "away_message": None})
+            await update.message.reply_text(
+                "🔔 <b>Bandman rejimi o'chirildi</b> (va maxsus matn tozalandi).",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        settings = db.update_settings_bulk({"away_mode": True, "away_message": reason})
+        await update.message.reply_text(
+            f"🔕 <b>Bandman rejimi yoqildi!</b>\n\n"
+            f"Foydalanuvchilarga boradigan xabar:\n<i>{html.escape(reason)}</i>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    settings = db.get_settings()
+    new_val = not settings.get("away_mode", False)
+    settings = db.update_setting("away_mode", new_val)
+    status_msg = "🔕 <b>Bandman rejimi yoqildi!</b>" if new_val else "🔔 <b>Bandman rejimi o'chirildi!</b>"
+    await update.message.reply_text(
+        status_msg + "\n\n" + _format_settings_text(settings),
+        parse_mode=ParseMode.HTML,
+        reply_markup=admin_settings_keyboard(settings),
+    )
 
 
 async def ban_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1184,27 +1627,14 @@ async def banned_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/stats — statistika"""
+    """/stats — kengaytirilgan statistika"""
     if not is_admin(update.effective_user.id):
         return
 
-    all_users      = db.get_all_users()
-    total_users    = len(all_users)
-    banned         = sum(1 for u in all_users if u["is_banned"])
-    ticket_stats   = db.count_tickets_by_status()
-    total_messages = db.count_chat_messages()
-
     await update.message.reply_text(
-        msg.STATS_MESSAGE.format(
-            total_users    = total_users,
-            banned         = banned,
-            total_tickets  = sum(ticket_stats.values()),
-            pending        = ticket_stats.get("pending",  0),
-            answered       = ticket_stats.get("answered", 0),
-            closed         = ticket_stats.get("closed",   0),
-            total_messages = total_messages,
-        ),
+        _format_stats_text(),
         parse_mode=ParseMode.HTML,
+        reply_markup=admin_stats_keyboard(),
     )
 
 
@@ -1313,11 +1743,109 @@ async def admin_message_dispatcher(
     if text in admin_menu_map:
         context.user_data.pop("admin_mode", None)
         context.user_data.pop("pending_broadcast", None)
+        context.user_data.pop("target_user_id", None)
         await admin_menu_map[text](update, context)
         return
 
-    # ── Admin interaktiv kiritish rejimlari (broadcast / settings) ──
+    # ── Admin interaktiv kiritish rejimlari (broadcast / settings / direct msg / note) ──
     admin_mode = context.user_data.get("admin_mode")
+
+    if admin_mode == "awaiting_direct_msg":
+        target_id = context.user_data.pop("target_user_id", None)
+        context.user_data.pop("admin_mode", None)
+        if not target_id:
+            await message.reply_text("❌ Foydalanuvchi topilmadi.")
+            return
+
+        target_lang = db.get_user_lang(target_id)
+        active = db.get_user_active_ticket(target_id)
+        ticket_num = active["ticket_num"] if active else "—"
+
+        try:
+            if message.text:
+                await context.bot.send_message(
+                    chat_id=target_id,
+                    text=msg.get_text(
+                        "REPLY_FROM_ADMIN",
+                        lang=target_lang,
+                        reply_text=html.escape(message.text),
+                        ticket_num=ticket_num,
+                    ),
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                await context.bot.copy_message(
+                    chat_id=target_id,
+                    from_chat_id=message.chat_id,
+                    message_id=message.message_id,
+                )
+
+            if active:
+                db.update_ticket_status(active["ticket_num"], "answered")
+
+            msg_type, msg_content = _extract_message_summary(message)
+            db.save_chat_message(
+                user_id=target_id,
+                sender="admin",
+                msg_type=msg_type,
+                content=msg_content,
+                ticket_num=active["ticket_num"] if active else None,
+            )
+            await message.reply_text(
+                msg.REPLY_SENT_CONFIRM.format(user_id=target_id, ticket_num=ticket_num),
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception as exc:
+            await message.reply_text(f"❌ Xabar yuborilmadi: {exc}")
+        return
+
+    if admin_mode == "awaiting_user_note":
+        target_id = context.user_data.pop("target_user_id", None)
+        context.user_data.pop("admin_mode", None)
+        if not target_id:
+            return
+        if not text.strip():
+            await message.reply_text("❌ Iltimos, matn yuboring.")
+            return
+
+        if text.strip() == "-":
+            db.set_user_note(target_id, None)
+            prefix = "🗑 Eslatma o'chirildi!\n\n"
+        else:
+            db.set_user_note(target_id, text.strip())
+            prefix = "✅ Eslatma saqlandi!\n\n"
+
+        user_db = db.get_user(target_id)
+        if user_db:
+            await message.reply_text(
+                prefix + _format_user_profile_text(user_db),
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_user_profile_keyboard(target_id, bool(user_db.get("is_banned")), 0),
+            )
+        return
+
+    if admin_mode == "awaiting_away_msg":
+        if not text.strip():
+            await message.reply_text(
+                "❌ Iltimos, matn ko'rinishida yuboring.",
+                reply_markup=admin_cancel_inline(),
+            )
+            return
+
+        context.user_data.pop("admin_mode", None)
+        if text.strip() == "-":
+            settings = db.update_setting("away_message", None)
+            prefix = "🔄 Bandman xabari standart ko'p tilli matnga qaytarildi!\n\n"
+        else:
+            settings = db.update_settings_bulk({"away_mode": True, "away_message": text.strip()})
+            prefix = "✅ Bandman xabari saqlandi va rejim yoqildi!\n\n"
+
+        await message.reply_text(
+            prefix + _format_settings_text(settings),
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_settings_keyboard(settings),
+        )
+        return
 
     if admin_mode == "awaiting_broadcast":
         active_users = db.get_active_users()
@@ -1440,6 +1968,10 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("open",      open_tickets_command))
     app.add_handler(CommandHandler("close",     close_command))
     app.add_handler(CommandHandler("users",     users_command))
+    app.add_handler(CommandHandler("find",      find_command))
+    app.add_handler(CommandHandler("msg",       msg_command))
+    app.add_handler(CommandHandler("note",      note_command))
+    app.add_handler(CommandHandler("away",      away_command))
     app.add_handler(CommandHandler("banned",    banned_command))
     app.add_handler(CommandHandler("ban",       ban_command))
     app.add_handler(CommandHandler("unban",     unban_command))
@@ -1447,6 +1979,9 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("broadcast", broadcast_command))
     app.add_handler(CommandHandler("settings",  settings_command))
     app.add_handler(CommandHandler("history",   history_command))
+
+    # ── Global xato tutuvchi (deploy Conflict logini tozalaydi) ──
+    app.add_error_handler(error_handler)
 
     # ── Kontakt ──
     app.add_handler(MessageHandler(filters.CONTACT, contact_handler))
