@@ -835,10 +835,9 @@ async def admin_reply_handler(
     if message.text:
         await context.bot.send_message(
             chat_id    = target_id,
-            text       = msg.get_text(
-                "REPLY_FROM_ADMIN",
+            text       = msg.format_admin_reply(
+                html.escape(reply_text),
                 lang=target_lang,
-                reply_text=html.escape(reply_text),
                 ticket_num=ticket_num,
             ),
             parse_mode = ParseMode.HTML,
@@ -1011,10 +1010,9 @@ async def inline_button_handler(
         try:
             await context.bot.send_message(
                 chat_id=target_id,
-                text=msg.get_text(
-                    "REPLY_FROM_ADMIN",
+                text=msg.format_admin_reply(
+                    html.escape(qr_text),
                     lang=target_lang,
-                    reply_text=html.escape(qr_text),
                     ticket_num=ticket_num,
                 ),
                 parse_mode=ParseMode.HTML,
@@ -1450,10 +1448,9 @@ async def msg_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         try:
             await context.bot.send_message(
                 chat_id=target_id,
-                text=msg.get_text(
-                    "REPLY_FROM_ADMIN",
+                text=msg.format_admin_reply(
+                    html.escape(raw_text),
                     lang=target_lang,
-                    reply_text=html.escape(raw_text),
                     ticket_num=ticket_num,
                 ),
                 parse_mode=ParseMode.HTML,
@@ -1765,10 +1762,9 @@ async def admin_message_dispatcher(
             if message.text:
                 await context.bot.send_message(
                     chat_id=target_id,
-                    text=msg.get_text(
-                        "REPLY_FROM_ADMIN",
+                    text=msg.format_admin_reply(
+                        html.escape(message.text),
                         lang=target_lang,
-                        reply_text=html.escape(message.text),
                         ticket_num=ticket_num,
                     ),
                     parse_mode=ParseMode.HTML,

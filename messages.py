@@ -137,15 +137,27 @@ TEXTS = {
     },
 
     "MESSAGE_SENT": {
-        "uz": "📨 <b>Xabar yuborildi!</b>\n\n🎫 <code>#{ticket_num}</code> murojaatingiz doirasida.\n⏳ Javob kutib turing...",
-        "ru": "📨 <b>Сообщение отправлено!</b>\n\n🎫 По обращению: <code>#{ticket_num}</code>.\n⏳ Ожидайте ответа...",
-        "en": "📨 <b>Message sent!</b>\n\n🎫 Ticket: <code>#{ticket_num}</code>.\n⏳ Waiting for reply...",
+        "uz": "✅ <b>Xabaringiz yetkazildi</b>  •  <code>#{ticket_num}</code>\n<i>⏳ Tez orada javob qaytadi...</i>",
+        "ru": "✅ <b>Сообщение доставлено</b>  •  <code>#{ticket_num}</code>\n<i>⏳ Скоро отвечу...</i>",
+        "en": "✅ <b>Message delivered</b>  •  <code>#{ticket_num}</code>\n<i>⏳ I'll reply soon...</i>",
     },
 
     "REPLY_FROM_ADMIN": {
-        "uz": "💬 <b>Javob:</b>\n\n{reply_text}\n\n━━━━━━━━━━━━━━━━━\n🎫 <code>#{ticket_num}</code>",
-        "ru": "💬 <b>Ответ:</b>\n\n{reply_text}\n\n━━━━━━━━━━━━━━━━━\n🎫 <code>#{ticket_num}</code>",
-        "en": "💬 <b>Reply:</b>\n\n{reply_text}\n\n━━━━━━━━━━━━━━━━━\n🎫 <code>#{ticket_num}</code>",
+        "uz": (
+            "✉️ <b>Yangi xabar</b>{ticket_badge}\n\n"
+            "<blockquote>{reply_text}</blockquote>\n\n"
+            "<i>💬 Javob berish uchun shu yerga yozing</i>"
+        ),
+        "ru": (
+            "✉️ <b>Новое сообщение</b>{ticket_badge}\n\n"
+            "<blockquote>{reply_text}</blockquote>\n\n"
+            "<i>💬 Напишите сюда, чтобы ответить</i>"
+        ),
+        "en": (
+            "✉️ <b>New message</b>{ticket_badge}\n\n"
+            "<blockquote>{reply_text}</blockquote>\n\n"
+            "<i>💬 Type here to reply</i>"
+        ),
     },
 
     "TICKET_CLOSED_USER": {
@@ -451,6 +463,17 @@ def get_text(key: str, lang: str = "uz", **kwargs) -> str:
     lang_dict = TEXTS.get(key, {})
     template = lang_dict.get(lang) or lang_dict.get("uz", "")
     return template.format(**kwargs) if kwargs else template
+
+
+def format_admin_reply(reply_text: str, lang: str = "uz", ticket_num: Optional[str] = None) -> str:
+    """Admindan foydalanuvchiga boradigan xabarni zamonaviy dizaynda formatlaydi"""
+    badge = f"  •  <code>#{ticket_num}</code>" if (ticket_num and ticket_num != "—") else ""
+    return get_text(
+        "REPLY_FROM_ADMIN",
+        lang=lang,
+        ticket_badge=badge,
+        reply_text=reply_text,
+    )
 
 
 def get_category_display(cat_key: str, lang: str = "uz") -> tuple[str, str]:
