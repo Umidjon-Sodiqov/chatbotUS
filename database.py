@@ -437,6 +437,39 @@ def set_user_note(user_id: int, note: Optional[str]) -> None:
     )
 
 
+def sync_user_telegram_profile(
+    user_id: int,
+    first_name: Optional[str] = None,
+    last_name: Optional[str] = None,
+    username: Optional[str] = None,
+    bio: Optional[str] = None,
+    has_private_forwards: Optional[bool] = None,
+) -> None:
+    """Telegram API (get_chat) dan olingan jonli profil ma'lumotlarini MongoDB ga sinxronlaydi"""
+    update_fields: dict = {}
+    if first_name is not None:
+        update_fields["first_name"] = first_name
+    if last_name is not None:
+        update_fields["last_name"] = last_name
+    if username is not None:
+        update_fields["username"] = username
+    if bio is not None:
+        update_fields["bio"] = bio
+    if has_private_forwards is not None:
+        update_fields["has_private_forwards"] = bool(has_private_forwards)
+
+    if update_fields:
+        get_db().users.update_one(
+            {"user_id": user_id},
+            {"$set": update_fields},
+        )
+
+
+def count_user_tickets(user_id: int) -> int:
+    """Foydalanuvchining jami murojaatlari soni"""
+    return get_db().tickets.count_documents({"user_id": user_id})
+
+
 def get_users_paginated(page: int = 0, per_page: int = 6) -> tuple[list[dict], int]:
     """Foydalanuvchilarni sahifalab qaytaradi: (page_users, total_count)"""
     db = get_db()

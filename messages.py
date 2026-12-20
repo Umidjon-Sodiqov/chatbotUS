@@ -406,6 +406,7 @@ ADMIN_HELP = """
 
 /open — Ochiq murojaatlar (tugmali)
 /users — Foydalanuvchilar (sahifali profil)
+/profile &lt;user_id&gt; — Foydalanuvchi profilini ko'rish (Avatar + Bio + havola)
 /find &lt;so'rov&gt; — Foydalanuvchini qidirish
 /msg &lt;user_id&gt; [matn] — Birinchi bo'lib yozish
 /note &lt;user_id&gt; &lt;matn&gt; — Shaxsiy eslatma

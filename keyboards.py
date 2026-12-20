@@ -143,7 +143,8 @@ def admin_ticket_keyboard(ticket_num: str, user_id: int, is_banned: bool = False
             ban_btn,
         ],
         [
-            InlineKeyboardButton("📜 Suhbat tarixi", callback_data=f"hist_{user_id}"),
+            InlineKeyboardButton("👤 Profilni ko'rish", callback_data=f"uopen_{user_id}"),
+            InlineKeyboardButton("📜 Suhbat tarixi",   callback_data=f"hist_{user_id}"),
         ],
     ])
 
@@ -156,7 +157,11 @@ def admin_user_actions(user_id: int, is_banned: bool = False) -> InlineKeyboardM
         InlineKeyboardButton("🚫 Bloklash",          callback_data=f"ban_{user_id}")
     )
     return InlineKeyboardMarkup([
-        [ban_btn, InlineKeyboardButton("📜 Tarix", callback_data=f"hist_{user_id}")]
+        [
+            InlineKeyboardButton("👤 Profilni ko'rish", callback_data=f"uopen_{user_id}"),
+            InlineKeyboardButton("📜 Tarix",            callback_data=f"hist_{user_id}"),
+        ],
+        [ban_btn],
     ])
 
 
@@ -165,8 +170,11 @@ def unban_button_inline(user_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data=f"unban_{user_id}"),
-            InlineKeyboardButton("📜 Tarix",             callback_data=f"hist_{user_id}"),
-        ]
+        ],
+        [
+            InlineKeyboardButton("👤 Profilni ko'rish", callback_data=f"uopen_{user_id}"),
+            InlineKeyboardButton("📜 Tarix",            callback_data=f"hist_{user_id}"),
+        ],
     ])
 
 
@@ -195,13 +203,21 @@ def admin_users_page_keyboard(users: list[dict], page: int, total_pages: int) ->
     """Foydalanuvchilar ro'yxati — sahifalangan va har bir user bosiladigan"""
     rows = []
     for u in users:
-        full_name = msg.format_full_name(u.get("first_name"), u.get("last_name"))
-        if len(full_name) > 22:
-            full_name = full_name[:22] + "…"
+        has_name = bool((u.get("first_name") or "").strip() or (u.get("last_name") or "").strip())
+        if has_name:
+            display = msg.format_full_name(u.get("first_name"), u.get("last_name"))
+            if len(display) > 22:
+                display = display[:22] + "…"
+        elif u.get("username"):
+            display = f"@{u['username']}"
+        else:
+            # Faqat ID bo'lsa — aniq ID ko'rinadi
+            display = f"ID: {u['user_id']}"
+
         badge = "🚫" if u.get("is_banned") else "👤"
         note_mark = " 📝" if u.get("note") else ""
-        uname = f" (@{u['username']})" if u.get("username") else ""
-        label = f"{badge} {full_name}{uname}{note_mark}"
+        uname = f" (@{u['username']})" if (has_name and u.get("username")) else ""
+        label = f"{badge} {display}{uname}{note_mark}"
         if len(label) > 48:
             label = label[:47] + "…"
         rows.append([InlineKeyboardButton(label, callback_data=f"uview_{u['user_id']}_{page}")])
@@ -215,29 +231,80 @@ def admin_users_page_keyboard(users: list[dict], page: int, total_pages: int) ->
             nav.append(InlineKeyboardButton("Keyingi ➡️", callback_data=f"upage_{page + 1}"))
         rows.append(nav)
 
+    rows.append([InlineKeyboardButton("🔍 Qidirish / ID bo'yicha profil", callback_data="ufind_prompt")])
     return InlineKeyboardMarkup(rows)
 
 
-def admin_user_profile_keyboard(user_id: int, is_banned: bool, back_page: int = 0) -> InlineKeyboardMarkup:
-    """Foydalanuvchi profil kartasi uchun tezkor amal tugmalari"""
+def admin_user_profile_keyboard(
+    user_id: int,
+    is_banned: bool,
+    back_page: int = 0,
+    username: str = None,
+    phone: str = None,
+    allow_tg_id_url: bool = True,
+    include_full_preview: bool = True,
+    show_back: bool = True,
+) -> InlineKeyboardMarkup:
+    """
+    Foydalanuvchi profil kartasi uchun mukammal tugmalar:
+      - Telegram profilini to'g'ridan-to'g'ri ochish (username yoki faqat ID orqali tg://user?id=...)
+      - Jonli Telegram profilni (Avatar + Bio) ko'rish
+      - Xabar yozish, Tarix, Eslatma, Ban/Unban
+    """
+    rows = []
+
+    # ── 1-qator: Telegram profilini to'g'ridan-to'g'ri ochish ──
+    profile_links = []
+    if username:
+        clean_u = username.lstrip("@")
+        profile_links.append(
+            InlineKeyboardButton(f"👤 Profilni ochish (@{clean_u})", url=f"https://t.me/{clean_u}")
+        )
+    elif allow_tg_id_url:
+        profile_links.append(
+            InlineKeyboardButton("👤 Profilni ochish (Telegram)", url=f"tg://user?id={user_id}")
+        )
+
+    if phone and not username:
+        digits = "".join(ch for ch in str(phone) if ch.isdigit())
+        if len(digits) >= 7:
+            profile_links.append(
+                InlineKeyboardButton("📞 Raqam orqali profil", url=f"https://t.me/+{digits}")
+            )
+
+    if profile_links:
+        rows.append(profile_links)
+
+    # ── 2-qator: Jonli Telegram avatar + bio ko'rish ──
+    if include_full_preview:
+        rows.append([
+            InlineKeyboardButton("🖼 Profilni ko'rish (Avatar & Bio)", callback_data=f"uprof_{user_id}_{back_page}")
+        ])
+
+    # ── 3-qator: Muloqot va tarix ──
+    rows.append([
+        InlineKeyboardButton("✉️ Xabar yozish", callback_data=f"umsg_{user_id}"),
+        InlineKeyboardButton("📜 Tarix",        callback_data=f"hist_{user_id}"),
+    ])
+
+    # ── 4-qator: Eslatma va bloklash ──
     ban_btn = (
         InlineKeyboardButton("🔓 Blokdan chiqarish", callback_data=f"uunban_{user_id}_{back_page}")
         if is_banned else
         InlineKeyboardButton("🚫 Bloklash", callback_data=f"uban_{user_id}_{back_page}")
     )
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("✉️ Xabar yozish", callback_data=f"umsg_{user_id}"),
-            InlineKeyboardButton("📜 Tarix",        callback_data=f"hist_{user_id}"),
-        ],
-        [
-            InlineKeyboardButton("📝 Eslatma", callback_data=f"unote_{user_id}"),
-            ban_btn,
-        ],
-        [
-            InlineKeyboardButton("⬅️ Ro'yxatga qaytish", callback_data=f"upage_{back_page}"),
-        ],
+    rows.append([
+        InlineKeyboardButton("📝 Eslatma", callback_data=f"unote_{user_id}"),
+        ban_btn,
     ])
+
+    # ── 5-qator: Orqaga ──
+    if show_back:
+        rows.append([
+            InlineKeyboardButton("⬅️ Ro'yxatga qaytish", callback_data=f"upage_{back_page}"),
+        ])
+
+    return InlineKeyboardMarkup(rows)
 
 
 def admin_open_ticket_card_keyboard(ticket_num: str, user_id: int) -> InlineKeyboardMarkup:
@@ -247,7 +314,10 @@ def admin_open_ticket_card_keyboard(ticket_num: str, user_id: int) -> InlineKeyb
             InlineKeyboardButton("✅ Yopish", callback_data=f"close_{ticket_num}"),
             InlineKeyboardButton("✉️ Javob",  callback_data=f"umsg_{user_id}"),
             InlineKeyboardButton("📜 Tarix",  callback_data=f"hist_{user_id}"),
-        ]
+        ],
+        [
+            InlineKeyboardButton("👤 Profilni ko'rish", callback_data=f"uopen_{user_id}"),
+        ],
     ])
 
 
@@ -264,8 +334,9 @@ def admin_incoming_msg_keyboard(ticket_num: str, user_id: int, is_banned: bool =
             InlineKeyboardButton("⏳ Bandman",  callback_data=f"qr_busy_{user_id}_{ticket_num}"),
         ],
         [
-            InlineKeyboardButton("✅ Yopish", callback_data=f"close_{ticket_num}"),
-            InlineKeyboardButton("📜 Tarix",  callback_data=f"hist_{user_id}"),
+            InlineKeyboardButton("👤 Profil",  callback_data=f"uopen_{user_id}"),
+            InlineKeyboardButton("📜 Tarix",   callback_data=f"hist_{user_id}"),
+            InlineKeyboardButton("✅ Yopish",  callback_data=f"close_{ticket_num}"),
             ban_btn,
         ],
     ])

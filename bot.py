@@ -23,7 +23,7 @@ from typing import Optional
 
 from telegram import Update, Message
 from telegram.constants import ParseMode
-from telegram.error import Conflict
+from telegram.error import Conflict, BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -231,30 +231,264 @@ def _format_stats_text() -> str:
     )
 
 
-def _format_user_profile_text(user_db: dict) -> str:
-    """Foydalanuvchi profil kartasi matni (admin uchun)"""
-    full_name = html.escape(msg.format_full_name(user_db.get("first_name"), user_db.get("last_name")))
-    username  = msg.format_username(user_db.get("username"))
+async def _fetch_live_telegram_profile(bot, user_id: int, fetch_photo: bool = False) -> dict:
+    """
+    Telegram Bot API orqali foydalanuvchining jonli profil ma'lumotlarini
+    (ism, username, bio, maxfiylik, profil rasmi) oladi va MongoDB ga sinxronlaydi.
+    """
+    info = {
+        "fetched": False,
+        "first_name": None,
+        "last_name": None,
+        "username": None,
+        "active_usernames": [],
+        "bio": None,
+        "has_private_forwards": False,
+        "photo_file_id": None,
+        "photo_count": 0,
+    }
+
+    try:
+        chat = await bot.get_chat(user_id)
+        info["fetched"] = True
+        info["first_name"] = getattr(chat, "first_name", None)
+        info["last_name"] = getattr(chat, "last_name", None)
+        info["username"] = getattr(chat, "username", None)
+        info["active_usernames"] = list(getattr(chat, "active_usernames", None) or [])
+        info["bio"] = getattr(chat, "bio", None)
+        info["has_private_forwards"] = bool(getattr(chat, "has_private_forwards", False))
+
+        if db.get_user(user_id):
+            db.sync_user_telegram_profile(
+                user_id=user_id,
+                first_name=info["first_name"],
+                last_name=info["last_name"],
+                username=info["username"],
+                bio=info["bio"],
+                has_private_forwards=info["has_private_forwards"],
+            )
+    except Exception as exc:
+        logger.debug("get_chat(%s) olinmadi: %s", user_id, exc)
+
+    if fetch_photo:
+        try:
+            photos = await bot.get_user_profile_photos(user_id, limit=1)
+            info["photo_count"] = getattr(photos, "total_count", 0) or 0
+            if photos and photos.photos and photos.photos[0]:
+                info["photo_file_id"] = photos.photos[0][-1].file_id
+        except Exception as exc:
+            logger.debug("get_user_profile_photos(%s) olinmadi: %s", user_id, exc)
+
+    return info
+
+
+def _format_user_profile_text(
+    user_db: dict,
+    live_info: Optional[dict] = None,
+    privacy_restricted: bool = False,
+    no_photo_note: bool = False,
+) -> str:
+    """Foydalanuvchi profil kartasi matni (faqat ID bo'lsa ham mukammal ishlaydi)"""
+    uid = user_db["user_id"]
+    first_name = (live_info or {}).get("first_name") or user_db.get("first_name")
+    last_name  = (live_info or {}).get("last_name") or user_db.get("last_name")
+    username   = (live_info or {}).get("username") or user_db.get("username")
+    bio        = (live_info or {}).get("bio") or user_db.get("bio")
+    has_priv   = bool((live_info or {}).get("has_private_forwards") or user_db.get("has_private_forwards"))
+    active_uns = (live_info or {}).get("active_usernames") or []
+
+    has_name = bool((first_name or "").strip() or (last_name or "").strip())
+    if has_name:
+        display_name = html.escape(msg.format_full_name(first_name, last_name))
+    elif username:
+        display_name = html.escape(f"@{username}")
+    else:
+        display_name = f"ID: {uid}"
+
+    # Telegramda ism ustiga bosganda to'g'ridan-to'g'ri profil ochiladigan havola
+    profile_mention = f'<a href="tg://user?id={uid}"><b>{display_name}</b></a>'
+
+    if username:
+        uname_str = f"@{html.escape(username)}"
+        extras = [f"@{html.escape(u)}" for u in active_uns if u.lower() != username.lower()]
+        if extras:
+            uname_str += f"  ({', '.join(extras[:3])})"
+    else:
+        uname_str = "<i>Yo'q</i>"
+
     phone     = msg.format_phone(user_db.get("phone"))
     lang_disp = msg.get_lang_display(user_db.get("lang") or "uz")
     joined_at = user_db.get("joined_at") or "—"
     status    = "🚫 Bloklangan" if user_db.get("is_banned") else "✅ Faol"
-    msg_cnt   = db.count_chat_messages(user_db["user_id"])
+    msg_cnt   = db.count_chat_messages(uid)
+    tkt_cnt   = db.count_user_tickets(uid)
     note      = html.escape(user_db["note"]) if user_db.get("note") else "<i>Yo'q</i>"
 
-    return (
-        f"👤 <b>Foydalanuvchi profili</b>\n"
-        f"━━━━━━━━━━━━━━━━━━━━━\n"
-        f"👤 Ism: <b>{full_name}</b>\n"
-        f"🔖 Username: {username}\n"
-        f"🆔 ID: <code>{user_db['user_id']}</code>\n"
-        f"📞 Telefon: {phone}\n"
-        f"🌐 Til: {lang_disp}\n"
-        f"📊 Holat: {status}\n"
-        f"💬 Xabarlar: <b>{msg_cnt} ta</b>\n"
-        f"📅 Qo'shilgan: <i>{joined_at}</i>\n"
-        f"📝 Eslatma: {note}"
-    )
+    lines = [
+        "👤 <b>Foydalanuvchi profili</b>",
+        "━━━━━━━━━━━━━━━━━━━━━",
+        f"👤 Profil: {profile_mention}",
+        f"🔖 Username: {uname_str}",
+        f"🆔 ID: <code>{uid}</code>",
+    ]
+
+    if bio:
+        clean_bio = html.escape(bio.strip())
+        if len(clean_bio) > 220:
+            clean_bio = clean_bio[:220] + "…"
+        lines.append(f"💬 Bio: <i>{clean_bio}</i>")
+
+    lines.extend([
+        f"📞 Telefon: {phone}",
+        f"🌐 Til: {lang_disp}",
+        f"📊 Holat: {status}",
+        f"🎫 Murojaatlar: <b>{tkt_cnt} ta</b>  |  💬 Xabarlar: <b>{msg_cnt} ta</b>",
+        f"📅 Qo'shilgan: <i>{joined_at}</i>",
+        f"📝 Eslatma: {note}",
+    ])
+
+    if no_photo_note:
+        lines.append("📷 <i>Profil rasmi mavjud emas yoki yashirilgan</i>")
+
+    if (privacy_restricted or has_priv) and not username:
+        lines.append(
+            "🔒 <i>Maxfiylik: user ID tugma havolasini cheklagan — tepasidagi "
+            f'<a href="tg://user?id={uid}">profil havolasini</a> bosing</i>'
+        )
+    elif not username:
+        lines.append(
+            f'🔗 <i>Tezkor kirish: <a href="tg://user?id={uid}">Telegram profilini ochish</a></i>'
+        )
+
+    return "\n".join(lines)
+
+
+async def _send_or_edit_user_profile(
+    bot,
+    target_id: int,
+    chat_id: int,
+    query=None,
+    back_page: int = 0,
+    with_photo: bool = False,
+    show_back: bool = True,
+) -> None:
+    """
+    Foydalanuvchi profilini jonli Telegram ma'lumotlari bilan ko'rsatadi.
+    Agar tg://user?id=... URL tugmasi Telegram maxfiylik chekloviga uchrasa,
+    avtomatik ravishda xatosiz zaxira rejimga o'tadi.
+    """
+    live = await _fetch_live_telegram_profile(bot, target_id, fetch_photo=with_photo)
+    user_db = db.get_user(target_id)
+
+    if not user_db:
+        if live["fetched"]:
+            user_db = {
+                "user_id": target_id,
+                "first_name": live["first_name"],
+                "last_name": live["last_name"],
+                "username": live["username"],
+                "bio": live["bio"],
+                "phone": None,
+                "lang": "uz",
+                "is_banned": 0,
+                "joined_at": "Bazada yo'q",
+                "note": None,
+            }
+        else:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=(
+                    f"❌ Foydalanuvchi topilmadi: <code>{target_id}</code>\n\n"
+                    "💡 Telegram botlar faqat botga ilgari yozgan foydalanuvchilarning profilini ko'ra oladi."
+                ),
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+    username = live.get("username") or user_db.get("username")
+    phone    = user_db.get("phone")
+    is_ban   = bool(user_db.get("is_banned"))
+    allow_id_url = not bool(live.get("has_private_forwards"))
+    has_photo = bool(with_photo and live.get("photo_file_id"))
+
+    def _build(allow_url: bool, priv_note: bool):
+        txt = _format_user_profile_text(
+            user_db,
+            live_info=live,
+            privacy_restricted=priv_note,
+            no_photo_note=(with_photo and not has_photo),
+        )
+        kb = admin_user_profile_keyboard(
+            user_id=target_id,
+            is_banned=is_ban,
+            back_page=back_page,
+            username=username,
+            phone=phone,
+            allow_tg_id_url=allow_url,
+            include_full_preview=not with_photo,
+            show_back=show_back,
+        )
+        return txt, kb
+
+    async def _deliver(txt: str, kb):
+        if has_photo:
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=live["photo_file_id"],
+                caption=txt[:1024],
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        elif query is not None and not with_photo:
+            if query.message and query.message.photo:
+                await query.edit_message_caption(
+                    caption=txt[:1024],
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+            else:
+                await query.edit_message_text(
+                    text=txt,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+        else:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=txt,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+
+    text, markup = _build(allow_id_url, not allow_id_url)
+    try:
+        await _deliver(text, markup)
+    except BadRequest as exc:
+        err_l = str(exc).lower()
+        if "message is not modified" in err_l:
+            return
+        if "button_user" in err_l or "privacy" in err_l or "user_id" in err_l:
+            # Telegram ID URL tugmasini maxfiylik sabab rad etdi — zaxira rejim
+            text2, markup2 = _build(False, True)
+            try:
+                await _deliver(text2, markup2)
+            except BadRequest as exc2:
+                if "message is not modified" not in str(exc2).lower():
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=text2,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup2,
+                    )
+        else:
+            # Masalan edit qilib bo'lmasa — yangi xabar sifatida yuboramiz
+            text2, markup2 = _build(False, True)
+            await bot.send_message(
+                chat_id=chat_id,
+                text=text2,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup2,
+            )
 
 
 USERS_PER_PAGE = 6
@@ -1047,16 +1281,52 @@ async def inline_button_handler(
         parts = data.split("_")
         target_id = int(parts[1])
         back_page = int(parts[2]) if len(parts) > 2 else 0
-        user_db = db.get_user(target_id)
-        if not user_db:
-            await query.message.reply_text(msg.USER_NOT_FOUND.format(user_id=target_id), parse_mode=ParseMode.HTML)
-            return
-        text = _format_user_profile_text(user_db)
-        markup = admin_user_profile_keyboard(target_id, bool(user_db.get("is_banned")), back_page)
-        try:
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-        except Exception:
-            await query.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        await _send_or_edit_user_profile(
+            bot=context.bot,
+            target_id=target_id,
+            chat_id=query.message.chat_id,
+            query=query,
+            back_page=back_page,
+            with_photo=False,
+            show_back=True,
+        )
+
+    elif data.startswith("uopen_"):
+        # Kelgan xabar / ticket / bloklanganlar ichidan profilni alohida ochish
+        target_id = int(data[6:])
+        await _send_or_edit_user_profile(
+            bot=context.bot,
+            target_id=target_id,
+            chat_id=query.message.chat_id,
+            query=None,
+            back_page=0,
+            with_photo=True,
+            show_back=True,
+        )
+
+    elif data.startswith("uprof_"):
+        # Jonli Telegram profil (Avatar + Bio + sinxronlash)
+        parts = data.split("_")
+        target_id = int(parts[1])
+        back_page = int(parts[2]) if len(parts) > 2 else 0
+        await _send_or_edit_user_profile(
+            bot=context.bot,
+            target_id=target_id,
+            chat_id=query.message.chat_id,
+            query=None,
+            back_page=back_page,
+            with_photo=True,
+            show_back=True,
+        )
+
+    elif data == "ufind_prompt":
+        context.user_data["admin_mode"] = "awaiting_user_search"
+        await query.message.reply_text(
+            "🔍 <b>Foydalanuvchini qidirish / ID orqali profil ochish</b>\n\n"
+            "Ism, <code>@username</code>, eslatma yoki to'g'ridan-to'g'ri <b>Telegram ID</b> yuboring:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_cancel_inline(),
+        )
 
     elif data.startswith("uban_") or data.startswith("uunban_"):
         is_ban_action = data.startswith("uban_")
@@ -1064,14 +1334,15 @@ async def inline_button_handler(
         target_id = int(parts[1])
         back_page = int(parts[2]) if len(parts) > 2 else 0
         db.set_ban(target_id, is_ban_action)
-        user_db = db.get_user(target_id)
-        if user_db:
-            text = _format_user_profile_text(user_db)
-            markup = admin_user_profile_keyboard(target_id, bool(user_db.get("is_banned")), back_page)
-            try:
-                await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-            except Exception:
-                pass
+        await _send_or_edit_user_profile(
+            bot=context.bot,
+            target_id=target_id,
+            chat_id=query.message.chat_id,
+            query=query,
+            back_page=back_page,
+            with_photo=False,
+            show_back=True,
+        )
 
     elif data.startswith("umsg_"):
         target_id = int(data[5:])
@@ -1383,6 +1654,31 @@ async def users_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
+async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/profile <user_id> — foydalanuvchi profilini jonli (Avatar + Bio + havola) ko'rish"""
+    if not is_admin(update.effective_user.id):
+        return
+
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text(
+            "👤 Foydalanish: <code>/profile &lt;user_id&gt;</code>\n"
+            "Masalan: <code>/profile 123456789</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    target_id = int(context.args[0])
+    await _send_or_edit_user_profile(
+        bot=context.bot,
+        target_id=target_id,
+        chat_id=update.message.chat_id,
+        query=None,
+        back_page=0,
+        with_photo=True,
+        show_back=True,
+    )
+
+
 async def find_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/find <so'rov> — foydalanuvchini ism, username, ID yoki eslatma bo'yicha qidirish"""
     if not is_admin(update.effective_user.id):
@@ -1398,6 +1694,18 @@ async def find_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     query_str = " ".join(context.args).strip()
     results = db.search_users(query_str, limit=10)
     if not results:
+        # Agar aniq raqamli ID bo'lsa — to'g'ridan-to'g'ri Telegram'dan profilni ochib ko'ramiz
+        if query_str.isdigit():
+            await _send_or_edit_user_profile(
+                bot=context.bot,
+                target_id=int(query_str),
+                chat_id=update.message.chat_id,
+                query=None,
+                back_page=0,
+                with_photo=True,
+                show_back=True,
+            )
+            return
         await update.message.reply_text(
             f"🔍 <code>{html.escape(query_str)}</code> bo'yicha foydalanuvchi topilmadi.",
             parse_mode=ParseMode.HTML,
@@ -1795,6 +2103,39 @@ async def admin_message_dispatcher(
             await message.reply_text(f"❌ Xabar yuborilmadi: {exc}")
         return
 
+    if admin_mode == "awaiting_user_search":
+        context.user_data.pop("admin_mode", None)
+        query_str = text.strip()
+        if not query_str:
+            await message.reply_text("❌ Iltimos, ism, username yoki ID yuboring.")
+            return
+        results = db.search_users(query_str, limit=10)
+        if results:
+            markup = admin_users_page_keyboard(results, page=0, total_pages=1)
+            await message.reply_text(
+                f"🔍 <b>Qidiruv natijasi</b> (<code>{html.escape(query_str)}</code> — {len(results)} ta):\n\n"
+                f"Profilni ochish uchun foydalanuvchini bosing:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
+            return
+        if query_str.isdigit():
+            await _send_or_edit_user_profile(
+                bot=context.bot,
+                target_id=int(query_str),
+                chat_id=message.chat_id,
+                query=None,
+                back_page=0,
+                with_photo=True,
+                show_back=True,
+            )
+            return
+        await message.reply_text(
+            f"🔍 <code>{html.escape(query_str)}</code> bo'yicha foydalanuvchi topilmadi.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     if admin_mode == "awaiting_user_note":
         target_id = context.user_data.pop("target_user_id", None)
         context.user_data.pop("admin_mode", None)
@@ -1806,18 +2147,20 @@ async def admin_message_dispatcher(
 
         if text.strip() == "-":
             db.set_user_note(target_id, None)
-            prefix = "🗑 Eslatma o'chirildi!\n\n"
+            await message.reply_text("🗑 Eslatma o'chirildi!")
         else:
             db.set_user_note(target_id, text.strip())
-            prefix = "✅ Eslatma saqlandi!\n\n"
+            await message.reply_text("✅ Eslatma saqlandi!")
 
-        user_db = db.get_user(target_id)
-        if user_db:
-            await message.reply_text(
-                prefix + _format_user_profile_text(user_db),
-                parse_mode=ParseMode.HTML,
-                reply_markup=admin_user_profile_keyboard(target_id, bool(user_db.get("is_banned")), 0),
-            )
+        await _send_or_edit_user_profile(
+            bot=context.bot,
+            target_id=target_id,
+            chat_id=message.chat_id,
+            query=None,
+            back_page=0,
+            with_photo=False,
+            show_back=True,
+        )
         return
 
     if admin_mode == "awaiting_away_msg":
@@ -1964,6 +2307,7 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("open",      open_tickets_command))
     app.add_handler(CommandHandler("close",     close_command))
     app.add_handler(CommandHandler("users",     users_command))
+    app.add_handler(CommandHandler("profile",   profile_command))
     app.add_handler(CommandHandler("find",      find_command))
     app.add_handler(CommandHandler("msg",       msg_command))
     app.add_handler(CommandHandler("note",      note_command))
