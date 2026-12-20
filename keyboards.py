@@ -258,11 +258,11 @@ def admin_user_profile_keyboard(
     if username:
         clean_u = username.lstrip("@")
         profile_links.append(
-            InlineKeyboardButton(f"👤 Profilni ochish (@{clean_u})", url=f"https://t.me/{clean_u}")
+            InlineKeyboardButton("👤 Profilni ochish", url=f"https://t.me/{clean_u}")
         )
     elif allow_tg_id_url:
         profile_links.append(
-            InlineKeyboardButton("👤 Profilni ochish (Telegram)", url=f"tg://user?id={user_id}")
+            InlineKeyboardButton("👤 Profilni ochish", url=f"tg://user?id={user_id}")
         )
 
     if phone and not username:
